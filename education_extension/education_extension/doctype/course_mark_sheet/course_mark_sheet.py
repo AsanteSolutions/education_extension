@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Asante Solutions and contributors
 # For license information, please see license.txt
 
+import re
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -100,6 +102,30 @@ def moderated_value(raw_score, maximum, method, value):
 	"""
 	moderated = raw_score * value if method == MODERATION_LINEAR else raw_score + value
 	return max(0, min(maximum, moderated))
+
+
+# What the entry grid reads as "absent". The grid parses marks in the browser
+# (`ABSENT_INPUT` and `parse_mark` in course_mark_sheet.js); this is the server's
+# copy for a mark typed anywhere else, so the two must accept the same words.
+ABSENT_INPUT = re.compile(r"^(a|abs|absent|-)$", re.IGNORECASE)
+
+
+def parse_mark(value, maximum):
+	"""A typed mark as the grid reads it: `{status, raw_score}`, or None where it
+	is not a possible mark. Empty is not marked, an absent word is absent, and
+	anything else must be a number from 0 to the maximum."""
+	text = str(value if value is not None else "").strip()
+	if not text:
+		return {"status": NOT_MARKED, "raw_score": 0}
+	if ABSENT_INPUT.match(text):
+		return {"status": ABSENT, "raw_score": 0}
+	try:
+		score = float(text)
+	except ValueError:
+		return None
+	if not (0 <= score <= maximum):
+		return None
+	return {"status": MARKED, "raw_score": score}
 
 
 def _full_name(user):

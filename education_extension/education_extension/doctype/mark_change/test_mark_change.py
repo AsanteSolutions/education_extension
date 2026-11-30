@@ -65,6 +65,18 @@ class TestMarkChange(FrappeTestCase):
 		self.assertTrue(meta.get_field("approved_by").read_only)
 		self.assertTrue(meta.get_field("applied_on").read_only)
 
+	def test_an_older_change_with_a_score_cancels_back_to_that_mark(self):
+		"""Changes submitted before `previous_status` existed only ever replaced a
+		mark or an absence, and an absence was stored as 0."""
+		change = frappe.get_doc({"doctype": "Mark Change", "previous_score": 62})
+		self.assertEqual(change.previous_mark(), ("Marked", 62))
+
+	def test_an_older_change_from_zero_is_not_guessed(self):
+		"""A 0 from before the status was recorded could be either; refusing is
+		better than turning an absence into a fail or a fail into a gap."""
+		change = frappe.get_doc({"doctype": "Mark Change", "previous_score": 0})
+		self.assertRaises(frappe.ValidationError, change.previous_mark)
+
 	def _student(self):
 		needs_doctype(self, "Student")
 		students = frappe.get_all("Student", pluck="name", limit=1)
@@ -132,9 +144,7 @@ class TestAReMarkLandsOnTheSittingItNames(FrappeTestCase):
 		for sitting, expected in self.paper["by_sitting"].items():
 			found = self.change_for(sitting).find_mark()
 			self.assertIsNotNone(found, sitting)
-			self.assertEqual(
-				found[1], expected["name"], "a {0} re-mark landed elsewhere".format(sitting)
-			)
+			self.assertEqual(found[1], expected["name"], "a {0} re-mark landed elsewhere".format(sitting))
 			self.assertEqual(found[2], expected["total_score"])
 
 	def test_the_sittings_do_not_resolve_to_one_record(self):
@@ -172,9 +182,257 @@ class TestAReMarkLandsOnTheSittingItNames(FrappeTestCase):
 			result = frappe.db.get_value(
 				"Assessment Result", name, ["assessment_group", "custom_sitting as sitting"], as_dict=True
 			)
-			self.assertEqual(
-				sitting_of(result), (self.paper["assessment_group"], sitting), name
-			)
+			self.assertEqual(sitting_of(result), (self.paper["assessment_group"], sitting), name)
+
+
+class TestAReMarkOnAnApprovedSheet(FrappeTestCase):
+	"""A Mark Change against a real sheet, approved for the length of the test.
+
+	Approval is set straight onto the row rather than walked through the
+	workflow: what a re-mark depends on is that the sheet is the record
+	(docstatus 1), and every test rolls back.
+	"""
+
+	def setUp(self):
+		needs_doctype(self, "Course Mark Sheet", "Mark Change")
+		self.sheet_name, self.student, self.groups = self.a_student_with_two_marks()
+		frappe.db.set_value("Course Mark Sheet", self.sheet_name, "docstatus", 1, update_modified=False)
+		sheet = self.sheet()
+		self.entries = {e.assessment_group: e for e in sheet.entries if e.student == self.student}
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	@staticmethod
+	def a_student_with_two_marks():
+		for name in frappe.get_all(
+			"Course Mark Sheet", filters={"sitting": "Main"}, pluck="name", order_by="creation desc"
+		):
+			marked = {}
+			for e in frappe.get_doc("Course Mark Sheet", name).entries:
+				if e.status == "Marked" and 0 < e.raw_score < (e.maximum_score or 100):
+					marked.setdefault(e.student, []).append(e.assessment_group)
+			for student, groups in marked.items():
+				if len(groups) > 1:
+					return name, student, groups[:2]
+		raise unittest.SkipTest("no main sheet has a student with two marks to change")
+
+	def sheet(self):
+		return frappe.get_doc("Course Mark Sheet", self.sheet_name)
+
+	def entry(self, group):
+		return frappe.db.get_value(
+			"Course Mark Sheet Entry",
+			self.entries[group].name,
+			["status", "raw_score", "moderated_score"],
+			as_dict=True,
+		)
+
+	def totals(self):
+		return self.sheet().mark_totals()[self.student]
+
+	def change(self, group, new_score):
+		sheet = self.sheet()
+		return frappe.get_doc(
+			{
+				"doctype": "Mark Change",
+				"student": self.student,
+				"course": sheet.course,
+				"academic_year": sheet.academic_year,
+				"academic_term": sheet.academic_term,
+				"assessment_group": group,
+				"sitting": "Main",
+				"new_score": new_score,
+				"reason": "re-marked on appeal",
+			}
+		)
+
+	def submitted(self, group, new_score):
+		change = self.change(group, new_score).insert()
+		change.submit()
+		return change
+
+	def test_a_score_over_the_maximum_is_refused(self):
+		group = self.groups[0]
+		over = (self.entries[group].maximum_score or 100) + 1
+		before = self.entry(group)
+
+		with self.assertRaises(frappe.ValidationError):
+			self.change(group, over).insert()
+		self.assertEqual(self.entry(group), before)
+
+	def test_a_negative_score_is_refused(self):
+		group = self.groups[0]
+		before = self.entry(group)
+
+		with self.assertRaises(frappe.ValidationError):
+			self.change(group, -1).insert()
+		self.assertEqual(self.entry(group), before)
+
+	def test_the_maximum_itself_is_a_possible_mark(self):
+		group = self.groups[0]
+		top = self.entries[group].maximum_score or 100
+		self.submitted(group, top)
+		self.assertEqual(self.entry(group).raw_score, top)
+
+	def test_a_valid_change_is_applied_and_the_old_mark_kept(self):
+		group = self.groups[0]
+		old = self.entries[group].raw_score
+		new = 0 if old else 1
+
+		change = self.submitted(group, new)
+
+		self.assertEqual(self.entry(group).status, "Marked")
+		self.assertEqual(self.entry(group).raw_score, new)
+		self.assertEqual(change.previous_score, old)
+		self.assertEqual(change.previous_status, "Marked")
+		self.assertTrue(has_remark_changes(self.student, change.academic_term))
+
+	def test_absent_is_accepted_where_the_sheet_accepts_it(self):
+		"""The words the entry grid reads as absent, on a mark that is on a sheet."""
+		group = self.groups[0]
+		change = self.submitted(group, "a")
+
+		self.assertEqual(change.new_score, "Absent")
+		self.assertEqual(self.entry(group).status, "Absent")
+		self.assertEqual(self.entry(group).raw_score, 0)
+
+	def test_cancelling_puts_back_the_old_mark_and_its_totals(self):
+		"""The semester and final mark are worked out from the marks, so putting
+		the mark back has to bring them back with it."""
+		group = self.groups[0]
+		before, totals_before = self.entry(group), self.totals()
+		new = 0 if self.entries[group].raw_score else 1
+
+		change = self.submitted(group, new)
+		self.assertNotEqual(self.entry(group), before)
+
+		change.cancel()
+
+		self.assertEqual(self.entry(group), before)
+		self.assertEqual(self.totals(), totals_before)
+
+	def test_cancelling_puts_back_an_absence_as_an_absence(self):
+		"""An absence is stored as a 0, so the score alone would bring it back as
+		a mark of 0 -- a fail where there should be a gap."""
+		group = self.groups[0]
+		frappe.db.set_value(
+			"Course Mark Sheet Entry",
+			self.entries[group].name,
+			{"status": "Absent", "raw_score": 0, "moderated_score": 0},
+			update_modified=False,
+		)
+		totals_before = self.totals()
+
+		change = self.submitted(group, 55)
+		self.assertEqual(change.previous_status, "Absent")
+		change.cancel()
+
+		self.assertEqual(self.entry(group).status, "Absent")
+		self.assertEqual(self.totals(), totals_before)
+
+	def test_cancelling_on_a_moderated_sheet_puts_back_the_moderated_mark(self):
+		group = self.groups[0]
+		entry = self.entries[group]
+		frappe.db.set_value(
+			"Course Mark Sheet",
+			self.sheet_name,
+			{"moderation_method": MODERATION_FLAT, "moderation_value": 5},
+			update_modified=False,
+		)
+		frappe.db.set_value(
+			"Course Mark Sheet Entry",
+			entry.name,
+			"moderated_score",
+			moderated_value(entry.raw_score, entry.maximum_score or 100, MODERATION_FLAT, 5),
+			update_modified=False,
+		)
+		before = self.entry(group)
+
+		change = self.submitted(group, 10)
+		self.assertEqual(self.entry(group).moderated_score, 15)
+		change.cancel()
+
+		self.assertEqual(self.entry(group), before)
+
+	def test_cancelling_one_change_keeps_remarking_while_another_stands(self):
+		"""The report goes onto the Remarking issue date while any change for that
+		student and term is in force, and comes off it with the last."""
+		from education_extension.education_extension.doctype.student_progress_report.student_progress_report import (
+			_has_remarked_result,
+		)
+
+		term = self.sheet().academic_term
+		report = frappe._dict(student=self.student, academic_term=term)
+		remarked_without_changes = _has_remarked_result(report)
+
+		first = self.submitted(self.groups[0], 1)
+		second = self.submitted(self.groups[1], 1)
+
+		first.cancel()
+		self.assertTrue(has_remark_changes(self.student, term))
+		self.assertTrue(_has_remarked_result(report))
+
+		second.cancel()
+		self.assertFalse(has_remark_changes(self.student, term))
+		# Amended results count as remarking too; the report is back to what
+		# those alone say.
+		self.assertEqual(_has_remarked_result(report), remarked_without_changes)
+
+	def test_an_earlier_change_cannot_be_undone_under_a_later_one(self):
+		"""Putting back the first change's old mark would discard the second
+		correction. They come off in the order they went on."""
+		group = self.groups[0]
+		original = self.entry(group)
+
+		first = self.submitted(group, 1)
+		second = self.submitted(group, 2)
+
+		with self.assertRaises(frappe.ValidationError) as refused:
+			first.cancel()
+		self.assertIn(second.name, str(refused.exception))
+		self.assertEqual(self.entry(group).raw_score, 2)
+
+		second.cancel()
+		self.assertEqual(self.entry(group).raw_score, 1)
+		first.reload()
+		first.cancel()
+		self.assertEqual(self.entry(group), original)
+
+
+class TestAbsentNeedsASheet(FrappeTestCase):
+	"""An Assessment Result holds a score and nothing else, so it cannot say a
+	student was absent."""
+
+	def setUp(self):
+		needs_doctype(self, "Assessment Result", "Mark Change")
+		self.paper = a_paper_sat_twice()
+		if not self.paper:
+			self.skipTest("no student on this site has a mark on an Assessment Result")
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_absent_is_refused_on_an_assessment_result(self):
+		sitting = sorted(self.paper["by_sitting"])[0]
+		change = frappe.get_doc(
+			{
+				"doctype": "Mark Change",
+				"student": self.paper["student"],
+				"course": self.paper["course"],
+				"academic_year": frappe.db.get_value(
+					"Academic Term", self.paper["academic_term"], "academic_year"
+				),
+				"academic_term": self.paper["academic_term"],
+				"assessment_group": self.paper["assessment_group"],
+				"sitting": sitting,
+				"new_score": "a",
+				"reason": "recorded absent",
+			}
+		)
+		self.assertEqual(change.find_mark()[0], "Assessment Result")
+		with self.assertRaises(frappe.ValidationError):
+			change.insert()
 
 
 def a_paper_sat_twice():
@@ -235,6 +493,11 @@ def run_tests(verbosity=2):
 	"""
 	suite = unittest.TestSuite()
 	loader = unittest.TestLoader()
-	for case in (TestMarkChange, TestAReMarkLandsOnTheSittingItNames):
+	for case in (
+		TestMarkChange,
+		TestAReMarkLandsOnTheSittingItNames,
+		TestAReMarkOnAnApprovedSheet,
+		TestAbsentNeedsASheet,
+	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)

@@ -15,6 +15,7 @@
   "assessment_group",
   "sitting",
   "previous_score",
+  "previous_status",
   "new_score",
   "amended_from",
   "section_break_reason",
@@ -101,11 +102,19 @@
    "read_only": 1
   },
   {
+   "description": "Marked, Absent or Not Marked before this change, so cancelling can put it back exactly.",
+   "fieldname": "previous_status",
+   "fieldtype": "Data",
+   "label": "Previous Status",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "description": "A mark out of the assessment's maximum, or a for absent where the mark is on a mark sheet.",
    "fieldname": "new_score",
-   "fieldtype": "Float",
+   "fieldtype": "Data",
    "in_list_view": 1,
    "label": "New Score",
-   "precision": "2",
    "reqd": 1
   },
   {
@@ -180,7 +189,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-08-28 12:00:00.000000",
+ "modified": "2026-11-30 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Education Extension",
  "name": "Mark Change",

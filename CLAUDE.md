@@ -23,7 +23,7 @@ import frappe
 frappe.init(site="hrms.localhost"); frappe.connect(); frappe.set_user("Administrator")
 import importlib
 for name in ["test_academic_standing", "test_api", "test_dashboard", "test_desk",
-             "test_marking", "test_patches", "test_progress_report",
+             "test_lms_sync", "test_marking", "test_patches", "test_progress_report",
              "test_registration", "test_registration_forms",
              "doctype.course_mark_sheet.test_course_mark_sheet",
              "doctype.mark_change.test_mark_change",
@@ -32,7 +32,7 @@ for name in ["test_academic_standing", "test_api", "test_dashboard", "test_desk"
     print(name, r.testsRun, len(r.failures), len(r.errors))
 ```
 
-~446 tests, and they should all pass. Prefer this **plain-python runner over
+~480 tests, and they should all pass. Prefer this **plain-python runner over
 `bench console`**: the console runs each top-level statement as its own IPython
 cell, so a function or lambda defined in one cell cannot see names from another
 and you get spurious `NameError`s. Through the console, load the script with

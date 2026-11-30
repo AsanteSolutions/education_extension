@@ -148,13 +148,38 @@ def enqueue(method, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+# A Program Enrollment counts from when it is submitted until it is cancelled
+# or deleted. Membership used to be granted on insert and taken away only on
+# delete, so a draft let a student into the LMS programme and a cancelled
+# enrolment left them in it, still seeing its courses. Amending a cancelled one
+# submits a new enrolment, which brings the membership back by the same door.
+#
+# Its courses follow on their own: the education app deletes a Program
+# Enrollment's Course Enrollments when it is cancelled and creates them when one
+# is submitted, and those fire the Course Enrollment hooks below.
+
+
 def on_program_enrollment(doc, method=None):
 	enqueue("add_program_member", program=doc.program, student=doc.student)
 
 
+def on_program_enrollment_cancel(doc, method=None):
+	enqueue(
+		"remove_program_member",
+		program=doc.program,
+		student=doc.student,
+		leaving=doc.name,
+	)
+
+
 def on_program_enrollment_trash(doc, method=None):
 	# Read now rather than in the job: by the time it runs the enrolment is gone.
-	enqueue("remove_program_member", program=doc.program, student=doc.student)
+	enqueue(
+		"remove_program_member",
+		program=doc.program,
+		student=doc.student,
+		leaving=doc.name,
+	)
 
 
 def on_course_enrollment(doc, method=None):
@@ -162,7 +187,12 @@ def on_course_enrollment(doc, method=None):
 
 
 def on_course_enrollment_trash(doc, method=None):
-	enqueue("remove_course_enrollment", course=doc.course, student=doc.student)
+	enqueue(
+		"remove_course_enrollment",
+		course=doc.course,
+		student=doc.student,
+		leaving=doc.name,
+	)
 
 
 def on_lms_program(doc, method=None):
@@ -203,10 +233,61 @@ def add_program_member(program, student):
 		lms_program.save(ignore_permissions=True)
 
 
-def remove_program_member(program, student):
-	"""Take the student out of the matching LMS programme."""
+def still_in_program(program, student, leaving=None):
+	"""Whether another submitted Program Enrollment keeps the student in this
+	programme -- a semester repeated in a later year is a second one.
+
+	`leaving` is the enrolment going away, left out by name: a queued job runs
+	once it is gone, but the same job run inline (a console, a test) runs
+	while it is still there.
+	"""
+	return bool(
+		frappe.get_all(
+			"Program Enrollment",
+			filters={
+				"student": student,
+				"program": program,
+				"docstatus": 1,
+				"name": ["!=", leaving or ""],
+			},
+			limit=1,
+		)
+	)
+
+
+def still_taking_course(course, student, leaving=None):
+	"""Whether another active enrolment keeps the student in this course.
+
+	A module carried over into a later semester sits in two Program
+	Enrollments, so withdrawing it from the LMS because one of them was
+	cancelled would take it away from a student still registered for it. A
+	Course Enrollment counts while its Program Enrollment is submitted, or when
+	it belongs to none.
+	"""
+	return bool(
+		frappe.db.sql(
+			"""
+			select ce.name
+			from `tabCourse Enrollment` ce
+			left join `tabProgram Enrollment` pe on pe.name = ce.program_enrollment
+			where ce.student = %(student)s
+			  and ce.course = %(course)s
+			  and ce.name != %(leaving)s
+			  and (ifnull(ce.program_enrollment, '') = '' or pe.docstatus = 1)
+			limit 1
+			""",
+			{"student": student, "course": course, "leaving": leaving or ""},
+		)
+	)
+
+
+def remove_program_member(program, student, leaving=None):
+	"""Take the student out of the matching LMS programme, unless another
+	submitted enrolment still has them in it."""
 	member = student_login(student)
 	if not (member and frappe.db.exists("LMS Program", program)):
+		return
+	if still_in_program(program, student, leaving):
 		return
 
 	with as_service_user():
@@ -234,11 +315,14 @@ def add_course_enrollment(course, student):
 		).insert(ignore_permissions=True)
 
 
-def remove_course_enrollment(course, student):
-	"""Withdraw the student from the matching LMS course."""
+def remove_course_enrollment(course, student, leaving=None):
+	"""Withdraw the student from the matching LMS course, unless another
+	active enrolment still has them taking it."""
 	member = student_login(student)
 	slug = course_slug(course)
 	if not member:
+		return
+	if still_taking_course(course, student, leaving):
 		return
 
 	names = frappe.get_all(

@@ -191,7 +191,8 @@ doc_events = {
 	"Academic Remark": _RESOLVE_PROVISIONAL,
 	"Supplementary Academic Remark": _RESOLVE_PROVISIONAL,
 	"Program Enrollment": {
-		"after_insert": _LMS_SYNC + "on_program_enrollment",
+		"on_submit": _LMS_SYNC + "on_program_enrollment",
+		"on_cancel": _LMS_SYNC + "on_program_enrollment_cancel",
 		"on_trash": _LMS_SYNC + "on_program_enrollment_trash",
 	},
 	"Course Enrollment": {

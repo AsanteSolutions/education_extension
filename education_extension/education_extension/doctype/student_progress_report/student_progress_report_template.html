@@ -67,8 +67,12 @@ name (doc.student). #}
 
 	/* This letterhead is a single full-width image, so its size is controlled by
 	   the image width (zoom/transform are ignored by wkhtmltopdf's WebKit).
-	   Lower the percentage to make the letterhead smaller. */
-	.pr-letterhead img {
+	   Lower the percentage to make the letterhead smaller.
+
+	   Image letterheads only. Once the letterhead picked on the form was used, an
+	   HTML one could reach this, and its logo would have been stretched to the
+	   same 80% of the page. */
+	.pr-letterhead-image img {
 		width: 80% !important;
 		height: auto !important;
 		margin-left: -5px !important;
@@ -349,7 +353,7 @@ name (doc.student). #}
 	{#- Render the letterhead inline as normal flow content. Giving it id="header-html" would make
 	Frappe extract it into a repeating wkhtmltopdf page header and reserve a large top margin on
 	every page. -#} {% if letterhead and add_letterhead %}
-	<div class="pr-letterhead">{{ letterhead }}</div>
+	<div class="pr-letterhead{% if letterhead_is_image %} pr-letterhead-image{% endif %}">{{ letterhead }}</div>
 	{% endif %}
 
 	<div class="pr-title">{{ _("PROGRESS REPORT") }}</div>

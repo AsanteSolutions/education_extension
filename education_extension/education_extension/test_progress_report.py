@@ -439,6 +439,126 @@ class TestAnAmendedSupplementaryCommentIsARemarking(IntegrationTestCase):
 		)
 
 
+class TestTheLetterheadPickedIsTheOnePrinted(IntegrationTestCase):
+	"""The form offers a Letterhead, and the report used to ignore it.
+
+	`get_letter_head` reads `doc.letter_head`; the form's field is `letterhead`.
+	So whatever was picked, the default came out.
+	"""
+
+	# TARDI's legend, as supplied. The report must print it exactly so.
+	LEGEND = (
+		("DISC", "Discontinued"),
+		("FSUB", "Failed Subminimum"),
+		("C", "Condoned (49%)"),
+		("NSM", "No Semester Marks"),
+		("FS", "Failed Supplementary"),
+		("P", "Passed (50-74%)"),
+		("SUPP", "Supplementary"),
+		("F", "Failed (Below 40%)"),
+		("PD", "Passed with Distinction (75-100%)"),
+		("PS", "Passed Supplementary"),
+		("FSE", "Failed Special Exam"),
+		("PSE", "Passed Special Exam"),
+	)
+
+	def setUp(self):
+		needs_doctype(self, "Letter Head")
+		self.default = self.letter_head("Test Default Letterhead", "<p>DEFAULT-MARK</p>", is_default=1)
+		self.picked = self.letter_head("Test Picked Letterhead", "<p>PICKED-MARK</p>")
+
+	def tearDown(self):
+		frappe.db.rollback()
+
+	@staticmethod
+	def letter_head(name, content, source="HTML", is_default=0):
+		doc = frappe.get_doc(
+			{
+				"doctype": "Letter Head",
+				"letter_head_name": name,
+				"content": content,
+				"is_default": is_default,
+			}
+		).insert(ignore_permissions=True)
+		# `LetterHead.before_insert` makes every new one an Image letterhead;
+		# HTML is chosen afterwards, the way the Company letterheads were. Set on
+		# the row so `set_image` does not rebuild the content from an image.
+		frappe.db.set_value("Letter Head", doc.name, "source", source)
+		return doc
+
+	@staticmethod
+	def form(**values):
+		return frappe._dict({"add_letterhead": 1, "letterhead": None, **values})
+
+	def test_the_letterhead_picked_is_printed(self):
+		content, _image = report.get_report_letterhead(self.form(letterhead=self.picked.name))
+		self.assertIn("PICKED-MARK", content)
+		self.assertNotIn("DEFAULT-MARK", content)
+
+	def test_with_none_picked_the_default_is_printed(self):
+		content, _image = report.get_report_letterhead(self.form())
+		self.assertIn("DEFAULT-MARK", content)
+
+	def test_no_letterhead_is_printed_when_it_is_switched_off(self):
+		content, _image = report.get_report_letterhead(
+			self.form(add_letterhead=0, letterhead=self.picked.name)
+		)
+		self.assertIsNone(content)
+
+	def test_a_template_letterhead_is_rendered_first(self):
+		"""ERPNext's Company letterheads are templates. Inserted as they stand,
+		the browser asked for an image at the literal `{{ ... }}` and the PDF
+		failed on a broken link."""
+		templated = self.letter_head("Test Template Letterhead", "<p>{{ doc.company }}</p>")
+		content, _image = report.get_report_letterhead(self.form(letterhead=templated.name))
+
+		self.assertNotIn("{{", content)
+		company = frappe.defaults.get_global_default("company")
+		if company:
+			self.assertIn(company, content)
+
+	def test_only_an_image_letterhead_is_sized_as_an_image(self):
+		"""TARDI's letterhead is one picture, sized by its width. An HTML one is
+		left at its own sizes, or its logo would be stretched across the page."""
+		image = self.letter_head("Test Image Letterhead", "<img src='/files/x.png'>", source="Image")
+		self.assertTrue(report.get_report_letterhead(self.form(letterhead=image.name))[1])
+		self.assertFalse(report.get_report_letterhead(self.form(letterhead=self.picked.name))[1])
+
+	def printed(self, letterhead):
+		"""The HTML the endpoint hands to the PDF renderer, for a real student."""
+		needs_education_app(self)
+		row = frappe.db.get_value(
+			"Assessment Result",
+			{"docstatus": 1},
+			["student", "academic_year", "academic_term"],
+			as_dict=True,
+		)
+		if not row:
+			self.skipTest("this site has no results to print")
+
+		printed = {}
+		with patch.object(report, "get_pdf", side_effect=lambda html: printed.update(html=html) or b"%PDF"):
+			report.preview_progress_report(json.dumps({**row, "add_letterhead": 1, "letterhead": letterhead}))
+		return printed["html"]
+
+	def test_a_printed_image_letterhead_is_sized_as_one(self):
+		image = self.letter_head("Test Image Letterhead", "<img src='/files/x.png'>", source="Image")
+		self.assertIn('<div class="pr-letterhead pr-letterhead-image">', self.printed(image.name))
+
+	def test_the_printed_report_carries_the_picked_letterhead_and_the_legend(self):
+		"""Through the endpoint, so a template that never shows the letterhead,
+		or a legend that drifted, cannot pass on the helper alone."""
+		html = self.printed(self.picked.name)
+
+		self.assertIn("PICKED-MARK", html)
+		self.assertNotIn("DEFAULT-MARK", html)
+		# The stylesheet names the class too, so look at the letterhead's own div.
+		self.assertIn('<div class="pr-letterhead">', html)
+		for code, meaning in self.LEGEND:
+			self.assertRegex(html, rf">\s*(<sup>\d</sup>)?{code}\s*<", code)
+			self.assertIn(meaning, html, code)
+
+
 def run_tests(verbosity=2):
 	"""Run these from a console, since bench run-tests cannot bootstrap this site."""
 	suite = unittest.TestSuite()
@@ -449,6 +569,7 @@ def run_tests(verbosity=2):
 		TestTheSupplementaryColumnAgreesWithThePortal,
 		TestAnAegrotatIsSeenHoweverItWasRecorded,
 		TestAnAmendedSupplementaryCommentIsARemarking,
+		TestTheLetterheadPickedIsTheOnePrinted,
 	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)

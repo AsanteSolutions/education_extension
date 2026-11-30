@@ -92,7 +92,7 @@ def preview_progress_report(doc):
     # Footer stamp: when this PDF was generated, as opposed to when the marks were
     # issued.
     print_date = frappe.utils.getdate(frappe.utils.nowdate())
-    letterhead = get_letter_head(doc, not doc.add_letterhead)
+    letterhead, letterhead_is_image = get_report_letterhead(doc)
     signature_settings = frappe.get_single("Student Progress Report Settings")
     signature_one_name = signature_settings.signature_one_name
     signature_one_role = signature_settings.signature_one_role
@@ -102,7 +102,8 @@ def preview_progress_report(doc):
     signature_two = signature_settings.signature_two
     html = frappe.render_template(
 		"education_extension/education_extension/doctype/student_progress_report/student_progress_report_template.html",
-		{"doc": doc, "results": results, "courses": courses, "letterhead": letterhead and letterhead.get("content", None),
+		{"doc": doc, "results": results, "courses": courses, "letterhead": letterhead,
+		"letterhead_is_image": letterhead_is_image,
    		"add_letterhead": doc.add_letterhead if doc.add_letterhead else False,
 		"qualification": QUALIFICATION_NAME, "qualification_id": QUALIFICATION_ID,
 		"identity_number": get_identity_number(doc), "year_label": get_year_label(doc),
@@ -137,6 +138,43 @@ def _filename_for(student):
     """
     name = frappe.db.get_value("Student", student, "student_name") or student or ""
     return re.sub(r'[\r\n"\\/;]', "", name).strip() or "Student"
+
+
+def get_report_letterhead(doc):
+	"""The letterhead to print, as HTML, and whether it is a plain image.
+
+	The one picked on the form, or the Letter Head marked default when none is.
+	It used to be the default every time: `get_letter_head` looks for
+	`doc.letter_head`, and this form's field is `letterhead`, so the pick was
+	never seen.
+
+	Rendered the way Frappe's own print view renders one, because a Letter Head
+	can be a template -- ERPNext's Company letterheads read the logo and address
+	off `doc.company`. Inserted unrendered, the browser fetched an image at the
+	literal `{{ ... }}` and the PDF failed on a broken link. A report belongs to
+	no company of its own, so the letterhead is shown the default one.
+
+	Whether it is an image matters to the template: TARDI's letterhead is one
+	full-width picture sized by its width, and that sizing would stretch the
+	logo inside an HTML letterhead across the page.
+	"""
+	if not doc.add_letterhead:
+		return None, False
+
+	name = doc.letterhead or frappe.db.get_value("Letter Head", {"is_default": 1})
+	letter_head = frappe._dict(get_letter_head(doc, False, name) or {})
+	if not letter_head.content:
+		return None, False
+
+	context = frappe._dict(doc)
+	if not context.get("company"):
+		context.company = frappe.defaults.get_global_default("company")
+
+	content = frappe.render_template(letter_head.content, {"doc": context})
+	if letter_head.custom_css:
+		content += f"<style>{letter_head.custom_css}</style>"
+
+	return content, frappe.db.get_value("Letter Head", name, "source") == "Image"
 
 
 def get_identity_number(doc):

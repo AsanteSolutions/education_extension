@@ -50,8 +50,13 @@
         </ListRowItem>
       </ListRow>
     </ListView>
+    <!-- One dialog per invoice, and none once it closes. It used to be created
+      on the first Pay Now and kept, so every later invoice opened in a dialog
+      still showing the first one's amount, while the payment went to the
+      invoice clicked last. -->
     <FeesPaymentDialog
       v-if="currentRow"
+      :key="currentRow.invoice"
       :row="currentRow"
       :student="studentInfo"
       v-model="showPaymentDialog"
@@ -180,6 +185,12 @@ const openModal = (row) => {
   currentRow.value = row
   showPaymentDialog.value = true
 }
+
+// Closing lets go of the invoice, so the next Pay Now -- even on the same
+// invoice -- starts from a fresh dialog rather than whatever was typed last.
+watch(showPaymentDialog, (open) => {
+  if (!open) currentRow.value = null
+})
 
 const success = () => {
   feesResource.reload()

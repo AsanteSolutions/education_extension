@@ -67,7 +67,7 @@
   </div>
 </template>
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { FormControl, Dialog, createResource, ErrorMessage } from 'frappe-ui'
 import { createToast } from '../utils'
 
@@ -134,12 +134,15 @@ onMounted(() => {
   loadCheckout().catch(() => {})
 })
 
+// The invoice is passed in with each request rather than read off `props.row`
+// when the request is made. Reading the prop live is what let the payment go to
+// whichever invoice the dialog had last been given, whatever it was showing.
 const paymentOptions = createResource({
   url: 'education.education.billing.get_payment_options',
   makeParams(values) {
     return {
       doctype: 'Sales Invoice',
-      docname: props.row.invoice,
+      docname: values.invoice,
       phone: billingDetails.mobile_number,
       country: billingDetails.country,
     }
@@ -159,21 +162,27 @@ function openPaymentGateway(close) {
     validateFields()
     return
   }
+  // Fixed here, once: the order, the checkout and the record of how it went all
+  // name the invoice whose Pay Now opened this, even if the dialog is handed
+  // another while the checkout window is open.
+  const invoice = props.row.invoice
   paymentOptions.submit(
-    {},
+    { invoice },
     {
       onSuccess(data) {
         data.handler = (response) => {
-          handleSuccess(response, close)
+          handleSuccess(response, close, invoice)
         }
 
         loadCheckout()
           .then((Razorpay) => {
             const rzp = new Razorpay(data)
             rzp.open()
-            rzp.on('payment.failed', (response) => handleFailure(response))
+            rzp.on('payment.failed', (response) =>
+              handleFailure(response, invoice),
+            )
             rzp.on('payment.success', (response) =>
-              handleSuccess(response, close),
+              handleSuccess(response, close, invoice),
             )
           })
           .catch((err) => {
@@ -209,17 +218,19 @@ function validateFields() {
   }
 }
 
-function handleSuccess(response, close) {
+function handleSuccess(response, close, invoice) {
   paymentSuccessResource.submit(
     {
       response: response,
-      against_invoice: props.row.invoice,
-      billing_details: billingDetails,
+      against_invoice: invoice,
+      billing_details: { ...billingDetails },
     },
     {
       onSuccess(data) {
-        close()
+        // Told first: closing hands the invoice back to the page, which then
+        // takes this dialog away.
         emits('success')
+        close()
       },
       onError(err) {
         showError(err)
@@ -228,12 +239,12 @@ function handleSuccess(response, close) {
   )
 }
 
-function handleFailure(response) {
+function handleFailure(response, invoice) {
   paymentFailureResource.submit(
     {
       response: response,
-      against_invoice: props.row.invoice,
-      billing_details: billingDetails,
+      against_invoice: invoice,
+      billing_details: { ...billingDetails },
     },
     {
       onError(err) {
@@ -260,20 +271,43 @@ function showError(err, message) {
 const isMobilePresent = ref(true)
 const isEmailPresent = ref(true)
 
-const billingDetails = reactive({
-  program: props.row.program || '',
-  student: props.student.student_name || '',
-  amount: props.row.amount || '',
-  id: props.student.name || '',
-  mobile_number: '',
-  email: props.student.student_email_id || '',
-  address_line_1: props.student.address_line_1 || '',
-  address_line_2: props.student.address_line_2 || '',
-  city: props.student.city || '',
-  state: props.student.state || '',
-  country: props.student.country || '',
-  pincode: props.student.pincode || '',
-})
+// What the dialog shows for this invoice. Built from the props each time
+// rather than copied from them once: copied once, the amount, programme and
+// anything typed stayed with the first invoice the dialog was opened for.
+function initialDetails() {
+  return {
+    invoice: props.row.invoice || '',
+    program: props.row.program || '',
+    student: props.student.student_name || '',
+    amount: props.row.amount || '',
+    id: props.student.name || '',
+    mobile_number: '',
+    email: props.student.student_email_id || '',
+    address_line_1: props.student.address_line_1 || '',
+    address_line_2: props.student.address_line_2 || '',
+    city: props.student.city || '',
+    state: props.student.state || '',
+    country: props.student.country || '',
+    pincode: props.student.pincode || '',
+  }
+}
+
+const billingDetails = reactive(initialDetails())
+
+function reset() {
+  Object.assign(billingDetails, initialDetails())
+  isMobilePresent.value = true
+  isEmailPresent.value = true
+}
+
+// A different invoice, or the dialog closing, starts it over.
+watch(() => props.row?.invoice, reset)
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (!open) reset()
+  },
+)
 
 const allFields = [
   {
@@ -286,8 +320,14 @@ const allFields = [
         readonly: true,
       },
       {
-        label: 'Student',
+        label: 'Student ID',
         name: 'id',
+        type: 'data',
+        readonly: true,
+      },
+      {
+        label: 'Invoice',
+        name: 'invoice',
         type: 'data',
         readonly: true,
       },

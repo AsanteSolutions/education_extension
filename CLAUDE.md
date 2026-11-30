@@ -194,6 +194,5 @@ Changes here are expected to come with evidence, not just passing tests:
 
 `code-review-findings.md` at the repo root is **gitignored** but kept in the
 working tree: 60 review findings in 7 tiers, with VERIFIED/REFUTED/FIXED marks
-and what the evidence was. Tiers 2–7 are complete. Still open: **1.2** (the fees
-payment dialog charges a different invoice than the one on screen) and **3.5**
+and what the evidence was. Tiers 1, 2 and 4–7 are complete. Still open: **3.5**
 (a never-attempted module has no route back through the portal).

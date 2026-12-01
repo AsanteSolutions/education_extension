@@ -36,6 +36,9 @@ class TestDroppingStalePermissionOverrides(IntegrationTestCase):
 			"DocPerm",
 			filters={"parent": DOCTYPE},
 			fields=["role", "permlevel", *overrides.FLAGS],
+			# The rows are synced together and share a timestamp, so the default
+			# order is whatever the database returns that day.
+			order_by="idx asc",
 		)
 		if len(self.shipped) < 2:
 			self.skipTest("{0} ships fewer than two permission rows".format(DOCTYPE))
@@ -98,7 +101,12 @@ class TestDroppingStalePermissionOverrides(IntegrationTestCase):
 		"""The safety property. Another site may have granted something
 		deliberately, and this app has no business throwing that away."""
 		role = next(row.role for row in self.shipped if not row.get("amend"))
-		before = self.snapshot(omit=self.shipped[-1].role, grant=(role, "amend"))
+		# Omit some *other* role. Omitting the one granted on drops the grant
+		# with its row, leaving a snapshot with nothing added that the patch is
+		# right to remove -- which is how this failed whenever that role
+		# happened to come back last.
+		omit = next(row.role for row in reversed(self.shipped) if row.role != role)
+		before = self.snapshot(omit=omit, grant=(role, "amend"))
 
 		overrides.reconcile(DOCTYPE)
 

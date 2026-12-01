@@ -559,25 +559,35 @@ class TestTheLetterheadPickedIsTheOnePrinted(IntegrationTestCase):
 			self.assertIn(meaning, html, code)
 
 
-class TestPickingAStudentFillsInTheirLatestTerm(IntegrationTestCase):
-	"""The form fills in the year and term when a student is picked. It asked
-	the education app for the "current" enrolment -- the oldest in a year not
-	yet over -- so all through the second semester it filled in the first, and
-	the report printed results issued months before."""
+def terms_newest_first(student):
+	"""A student's submitted terms, newest first, worked out here rather than by
+	the code under test, so a test cannot agree with it by sharing its mistake."""
+	terms = {}
+	for row in frappe.get_all(
+		"Program Enrollment",
+		filters={"student": student, "docstatus": 1, "academic_term": ["is", "set"]},
+		fields=["academic_year", "academic_term"],
+	):
+		terms.setdefault(row.academic_term, row)
+	return sorted(
+		terms.values(),
+		key=lambda row: frappe.db.get_value("Academic Term", row.academic_term, "term_start_date"),
+		reverse=True,
+	)
+
+
+class TestPickingAStudentFillsInTheTermWithResults(IntegrationTestCase):
+	"""The form fills in the year and term when a student is picked: the newest
+	term whose results are out. It asked the education app for the "current"
+	enrolment -- the oldest in a year not yet over -- so all through the second
+	semester it filled in the first, and the report printed results issued
+	months before."""
 
 	def setUp(self):
 		needs_education_app(self)
-		needs_doctype(self, "Student Progress Report", "Program Enrollment", "Academic Term")
-
-	def tearDown(self):
-		frappe.set_user("Administrator")
-		frappe.db.rollback()
-
-	@staticmethod
-	def term_start(term):
-		return frappe.db.get_value("Academic Term", term, "term_start_date")
-
-	def students_in_more_than_one_term(self):
+		needs_doctype(
+			self, "Student Progress Report", "Program Enrollment", "Academic Term", "Progress Report Issue Date"
+		)
 		students = frappe.db.sql_list(
 			"""select student from `tabProgram Enrollment` where docstatus = 1
 			   and ifnull(academic_term, '') != ''
@@ -585,71 +595,101 @@ class TestPickingAStudentFillsInTheirLatestTerm(IntegrationTestCase):
 		)
 		if not students:
 			self.skipTest("no student here is enrolled in more than one term")
-		return students
+		self.students = students
+		self.student = students[0]
+		self.newest, self.previous = terms_newest_first(self.student)[:2]
 
-	def test_it_is_the_term_that_started_last(self):
-		for student in self.students_in_more_than_one_term():
-			terms = frappe.get_all(
-				"Program Enrollment",
-				filters={"student": student, "docstatus": 1, "academic_term": ["is", "set"]},
-				pluck="academic_term",
-			)
-			latest = report.latest_enrollment(student)
-			with self.subTest(student=student):
-				self.assertEqual(self.term_start(latest.academic_term), max(map(self.term_start, terms)))
-				self.assertEqual(
-					latest.academic_year,
-					frappe.db.get_value("Academic Term", latest.academic_term, "academic_year"),
-				)
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	@staticmethod
+	def hold_back(term, kinds=None):
+		"""Put a term's releases into the future, as if not yet made."""
+		filters = {"academic_term": term.academic_term, "docstatus": 1}
+		if kinds:
+			filters["issue_date_for"] = ["in", kinds]
+		for name in frappe.get_all("Progress Report Issue Date", filters=filters, pluck="name"):
+			frappe.db.set_value("Progress Report Issue Date", name, "released_to_students_at", "2099-01-01 00:00:00")
+
+	def released(self, term):
+		from education_extension.education_extension.doctype.progress_report_issue_date.progress_report_issue_date import (
+			is_released,
+		)
+
+		return is_released(term.academic_year, term.academic_term, report.ISSUE_DATE_STANDARD)
+
+	def test_the_newest_term_once_its_results_are_out(self):
+		if not self.released(self.newest):
+			self.skipTest("the newest term here has no results out yet")
+		self.assertEqual(report.term_to_report(self.student).academic_term, self.newest.academic_term)
+
+	def test_the_term_before_while_the_newest_has_nothing_out(self):
+		"""Registration enrols students for next year weeks before it has any
+		results; the report must not default to a page of dashes."""
+		self.hold_back(self.newest)
+		if not self.released(self.previous):
+			self.skipTest("the term before the newest has no results out either")
+
+		filled = report.term_to_report(self.student)
+		self.assertEqual(filled.academic_term, self.previous.academic_term)
+		self.assertEqual(filled.academic_year, self.previous.academic_year)
+
+	def test_a_semester_mark_alone_is_not_results(self):
+		"""The report prints final marks, so a term with only its semester mark
+		out is not one to default to."""
+		self.hold_back(self.newest, [report.ISSUE_DATE_STANDARD])
+		if not self.released(self.previous):
+			self.skipTest("the term before the newest has no results out")
+		self.assertEqual(report.term_to_report(self.student).academic_term, self.previous.academic_term)
+
+	def test_the_newest_term_where_nothing_is_out_at_all(self):
+		for term in terms_newest_first(self.student):
+			self.hold_back(term)
+		self.assertEqual(report.term_to_report(self.student).academic_term, self.newest.academic_term)
 
 	def test_it_is_not_what_the_form_used_to_fill_in(self):
-		"""The defect itself, against the call the form made. Where the two
-		agree there is nothing to show, so only students they differ on are
-		read -- and there must be some, or the old call was never wrong here."""
+		"""The defect itself, against the call the form made: where the two
+		differ, the term filled in now is the later one."""
 		from education.education.api import get_current_enrollment
 
 		differ = 0
-		for student in self.students_in_more_than_one_term():
+		for student in self.students:
 			old = get_current_enrollment(student)
-			if not old or old.academic_term == report.latest_enrollment(student).academic_term:
+			new = report.term_to_report(student)
+			if not old or not new or old.academic_term == new.academic_term:
 				continue
 			differ += 1
-			self.assertGreater(
-				self.term_start(report.latest_enrollment(student).academic_term),
-				self.term_start(old.academic_term),
-			)
+			start = lambda term: frappe.db.get_value("Academic Term", term, "term_start_date")  # noqa: E731
+			self.assertGreater(start(new.academic_term), start(old.academic_term))
 		if not differ:
 			self.skipTest("the old lookup happens to agree for every student on this site")
 
 	def test_an_enrolment_not_submitted_does_not_count(self):
-		"""A draft for a later term is not a registration."""
+		"""A draft for a later term is not a registration, released or not."""
 		latest = frappe.get_all("Academic Term", order_by="term_start_date desc", pluck="name", limit=1)
-		candidates = frappe.db.sql_list(
+		for student in frappe.db.sql_list(
 			"""select student from `tabProgram Enrollment` where docstatus = 1
 			   group by student having sum(academic_term = %s) = 0""",
 			latest,
-		)
-		for student in candidates:
-			before = report.latest_enrollment(student)
+		):
+			before = report.term_to_report(student)
 			if not before:
 				continue
 			source = frappe.get_all(
-				"Program Enrollment",
-				filters={"student": student, "docstatus": 1},
-				pluck="name",
-				limit=1,
+				"Program Enrollment", filters={"student": student, "docstatus": 1}, pluck="name", limit=1
 			)[0]
 			draft = frappe.copy_doc(frappe.get_doc("Program Enrollment", source))
 			draft.academic_term = latest[0]
 			draft.academic_year = frappe.db.get_value("Academic Term", latest[0], "academic_year")
 			draft.insert()
 
-			self.assertEqual(report.latest_enrollment(student).academic_term, before.academic_term)
+			self.assertEqual(report.term_to_report(student).academic_term, before.academic_term)
 			return
 		self.skipTest("every student here is already enrolled in the latest term")
 
 	def test_a_student_with_no_enrolment_gets_nothing(self):
-		self.assertIsNone(report.latest_enrollment("NO-SUCH-STUDENT"))
+		self.assertIsNone(report.term_to_report("NO-SUCH-STUDENT"))
 
 	def test_only_staff_may_ask(self):
 		"""It names its own student, so it is held to the same rule as the
@@ -657,18 +697,22 @@ class TestPickingAStudentFillsInTheirLatestTerm(IntegrationTestCase):
 		outsider = an_account_without_staff_roles()
 		if not outsider:
 			self.skipTest("no account on this site is outside the staff roles")
-		student = self.students_in_more_than_one_term()[0]
 		frappe.set_user(outsider)
 		with self.assertRaises(frappe.PermissionError):
-			report.latest_enrollment(student)
+			report.term_to_report(self.student)
 
 	def test_the_form_asks_this_app_rather_than_the_education_app(self):
-		with open(frappe.get_app_path(
-			"education_extension",
-			"education_extension", "doctype", "student_progress_report", "student_progress_report.js",
-		)) as handle:
+		with open(
+			frappe.get_app_path(
+				"education_extension",
+				"education_extension",
+				"doctype",
+				"student_progress_report",
+				"student_progress_report.js",
+			)
+		) as handle:
 			script = handle.read()
-		self.assertIn("student_progress_report.latest_enrollment", script)
+		self.assertIn("student_progress_report.term_to_report", script)
 		self.assertNotIn("get_current_enrollment", script)
 
 
@@ -683,7 +727,7 @@ def run_tests(verbosity=2):
 		TestAnAegrotatIsSeenHoweverItWasRecorded,
 		TestAnAmendedSupplementaryCommentIsARemarking,
 		TestTheLetterheadPickedIsTheOnePrinted,
-		TestPickingAStudentFillsInTheirLatestTerm,
+		TestPickingAStudentFillsInTheTermWithResults,
 	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)

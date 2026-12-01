@@ -79,7 +79,7 @@ import {
 	ErrorMessage,
 	FeatherIcon,
 	ListView,
-	createListResource,
+	createResource,
 	frappeRequest,
 } from 'frappe-ui'
 import { computed, reactive, ref, watch } from 'vue'
@@ -109,29 +109,24 @@ const selectedTerm = ref('')
 const grades = reactive({ data: null, loading: false, fetched: false, error: null })
 let latestRequest = 0
 
-// The terms on offer are the ones the student is actually enrolled for, not
-// every Academic Term on the site. A student can hold more than one enrolment
-// in a term, and the term is optional on an enrolment, so the responses are
-// reduced to the distinct terms that carry one.
-const enrollments = createListResource({
-	doctype: 'Program Enrollment',
-	fields: ['academic_year', 'academic_term'],
-	pageLength: 256,
+// The terms on offer are the ones the student is actually enrolled for, and
+// the one to open on, both decided by the server. The page opens on the newest
+// term with results out -- the newest enrolment is next year's as soon as
+// registration opens, weeks before it has anything to show -- and the printed
+// progress report defaults by the same rule. It used to be the store's current
+// programme, which the education app works out as the *oldest* enrolment in a
+// year that has not ended, so all through the second semester the page opened
+// on the first.
+const terms = createResource({
+	url: 'education_extension.education_extension.marking.get_student_terms',
 	auto: false,
 	onSuccess: (response) => {
 		const byTerm = new Map()
-		for (const enrollment of response) {
-			// `academic_term` is a link to Academic Term, so its value is that
-			// doctype's docname — `${academic_year} (${term_name})`, the same string
-			// the filters need.
-			if (enrollment.academic_term && !byTerm.has(enrollment.academic_term)) {
-				byTerm.set(enrollment.academic_term, enrollment.academic_year)
-			}
+		for (const term of response?.terms || []) {
+			byTerm.set(term.academic_term, term.academic_year)
 		}
 
-		// The docname sorts by year and then term, so this is chronological.
-		const terms = [...byTerm.keys()].sort()
-		allTerms.value = terms.map((term) => ({
+		allTerms.value = [...byTerm.keys()].map((term) => ({
 			label: term,
 			onClick: () => {
 				if (selectedTerm.value === term) return
@@ -139,12 +134,10 @@ const enrollments = createListResource({
 			},
 		}))
 
-		// The latest term, unless the student has already chosen one. It used to
-		// be the store's current programme, which the education app works out as
-		// the *oldest* enrolment in a year that has not ended -- so from the
-		// second semester on, the page opened on the first semester every time
-		// and a student had to find their current marks in the dropdown again.
-		const term = terms.includes(remembered.term) ? remembered.term : terms[terms.length - 1]
+		// The term the student last chose, while the portal stays open.
+		const term = byTerm.has(remembered.term)
+			? remembered.term
+			: response?.default?.academic_term
 		if (term) loadTerm(byTerm.get(term), term)
 	},
 })
@@ -155,8 +148,7 @@ watch(
 	student,
 	(name) => {
 		if (!name) return
-		enrollments.update({ filters: { student: name, docstatus: 1 } })
-		enrollments.reload()
+		terms.reload()
 	},
 	{ immediate: true },
 )
@@ -234,7 +226,7 @@ const tableColumns = computed(() => {
 
 // The first failure across the two requests, if any. Shown in place of the
 // table rather than leaving an empty one behind.
-const loadError = computed(() => enrollments.list.error || grades.error)
+const loadError = computed(() => terms.error || grades.error)
 
 // What the page shows: the table, an error, or a message standing in for it.
 // Ordered so the more specific reason wins — an unloaded student reads better
@@ -244,7 +236,7 @@ const view = computed(() => {
 
 	if (loadError.value) return { state: 'error' }
 	if (!student.value) return message('Your student details could not be loaded.')
-	if (enrollments.list.loading || !enrollments.list.fetched) return message('Loading grades...')
+	if (terms.loading || !terms.fetched) return message('Loading grades...')
 	if (!allTerms.value.length) return message('You are not enrolled for any term yet.')
 	if (!selectedTerm.value) return message('Select a term to see your grades.')
 	if (grades.loading || !grades.fetched) return message('Loading grades...')

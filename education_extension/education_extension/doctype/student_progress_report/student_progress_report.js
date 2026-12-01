@@ -42,13 +42,14 @@ frappe.ui.form.on('Student Progress Report', {
 		})
 	},
 
-	// The student's latest term, not the education app's "current enrolment",
-	// which is their oldest in a year that has not ended -- the first semester,
-	// all through the second. Asked of this app so the rule lives in one place.
+	// The student's newest term with results out, not the education app's
+	// "current enrolment", which is their oldest in a year that has not ended --
+	// the first semester, all through the second. Asked of the server so the
+	// portal's Grades page and this form default by the same rule.
 	student: function (frm) {
 		if (!frm.doc.student) return
 		frappe.call({
-			method: 'education_extension.education_extension.doctype.student_progress_report.student_progress_report.latest_enrollment',
+			method: 'education_extension.education_extension.doctype.student_progress_report.student_progress_report.term_to_report',
 			args: { student: frm.doc.student },
 			callback: function (r) {
 				const enrollment = r.message

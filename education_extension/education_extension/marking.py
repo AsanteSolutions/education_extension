@@ -921,6 +921,34 @@ def get_student_grades(academic_year, academic_term):
 	}
 
 
+
+@frappe.whitelist()
+def get_student_terms():
+	"""The terms the logged-in student can pick on the Grades page, oldest
+	first, and the one the page should open on.
+
+	Opens on the newest term with anything released -- the results, or the
+	semester mark ahead of them, which is the newest thing a student has to see
+	while the exams are being marked -- rather than on the newest enrolment,
+	which registration creates for next year weeks before it has any results.
+
+	The student is taken from the session, never from the caller.
+	"""
+	from education_extension.education_extension.api import _current_user_student
+	from education_extension.education_extension.doctype.progress_report_issue_date.progress_report_issue_date import (
+		enrolled_terms,
+		latest_released_term,
+	)
+
+	student = _current_user_student()
+	if not student:
+		return {"terms": [], "default": None}
+
+	return {
+		"terms": list(reversed(enrolled_terms(student))),
+		"default": latest_released_term(student, (ISSUE_DATE_STANDARD, ISSUE_DATE_SEMESTER_MARK)),
+	}
+
 def _notices_for_missing_results(student, academic_year, academic_term, by_course):
 	"""What the academic office has said about this student's unmarked modules.
 

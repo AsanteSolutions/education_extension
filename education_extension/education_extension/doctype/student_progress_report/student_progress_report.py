@@ -57,35 +57,35 @@ class StudentProgressReport(Document):
 
 
 @frappe.whitelist()
-def latest_enrollment(student):
-	"""The academic year and term to fill in when a student is picked: their
-	most recent submitted enrolment.
+def term_to_report(student):
+	"""The academic year and term to fill in when a student is picked: the
+	newest term whose results have been released, or the newest term where none
+	have.
 
 	The form used to ask the education app's `get_current_enrollment`, which
 	answers with the *oldest* enrolment in a year that has not ended. From the
 	second semester on that is the first semester, so every report defaulted to
-	results already printed months before; it also counted drafts and cancelled
-	enrolments, and found nothing at all for a student whose last year is over.
+	results printed months before; it also counted drafts and cancelled
+	enrolments, and found nothing for a student whose last year is over.
 
-	Ordered by when the term starts, falling back to when the enrolment was made
-	for one without a term, so an enrolment entered late for an earlier term
-	does not jump ahead of the current one.
+	Released means the results themselves. The semester mark going out early is
+	not enough: this report prints final marks, and a term with only its
+	semester mark out would print a page of dashes.
 	"""
 	frappe.has_permission("Student Progress Report", ptype="read", throw=True)
 
-	rows = frappe.db.sql(
-		"""
-		select pe.academic_year, pe.academic_term, pe.student_name
-		from `tabProgram Enrollment` pe
-		left join `tabAcademic Term` term on term.name = pe.academic_term
-		where pe.student = %(student)s and pe.docstatus = 1
-		order by term.term_start_date is null, term.term_start_date desc, pe.creation desc
-		limit 1
-		""",
-		{"student": student},
-		as_dict=True,
+	from education_extension.education_extension.doctype.progress_report_issue_date.progress_report_issue_date import (
+		latest_released_term,
 	)
-	return rows[0] if rows else None
+
+	term = latest_released_term(student, (ISSUE_DATE_STANDARD,))
+	if not term:
+		return None
+	return frappe._dict(
+		academic_year=term.academic_year,
+		academic_term=term.academic_term,
+		student_name=frappe.db.get_value("Student", student, "student_name"),
+	)
 
 @frappe.whitelist()
 def preview_progress_report(doc):

@@ -72,3 +72,47 @@ def is_released(academic_year, academic_term, issue_date_for):
 	"""
 	moment = release_moment(academic_year, academic_term, issue_date_for)
 	return bool(moment and moment <= now_datetime())
+
+
+def enrolled_terms(student):
+	"""The terms a student holds a submitted enrolment for, newest first.
+
+	Ordered by when the term starts, and by when the enrolment was made for a
+	term with no dates, so an enrolment entered late for an earlier term does not
+	jump ahead of the current one. A student can hold two enrolments in a term;
+	the term is listed once.
+	"""
+	rows = frappe.db.sql(
+		"""
+		select pe.academic_year, pe.academic_term
+		from `tabProgram Enrollment` pe
+		left join `tabAcademic Term` term on term.name = pe.academic_term
+		where pe.student = %(student)s and pe.docstatus = 1
+		  and ifnull(pe.academic_term, '') != ''
+		order by term.term_start_date is null, term.term_start_date desc, pe.creation desc
+		""",
+		{"student": student},
+		as_dict=True,
+	)
+	seen, terms = set(), []
+	for row in rows:
+		if row.academic_term not in seen:
+			seen.add(row.academic_term)
+			terms.append(row)
+	return terms
+
+
+def latest_released_term(student, kinds):
+	"""The newest term this student has results out for, by any of `kinds` of
+	release -- or, where nothing has been released yet, the newest term.
+
+	What a term should default to wherever one is picked for a student. The
+	newest enrolment alone is wrong for months at a time: registration enrols a
+	student in next year's first semester weeks before anything for it exists,
+	and the term opened on would then be the one term with nothing to show.
+	"""
+	terms = enrolled_terms(student)
+	for term in terms:
+		if any(is_released(term.academic_year, term.academic_term, kind) for kind in kinds):
+			return term
+	return terms[0] if terms else None

@@ -470,6 +470,109 @@ class TestSpecialDispensationCapsTheFinalMark(FrappeTestCase):
 		self.assertAlmostEqual(computed[other]["final_mark"], 80, places=6)
 
 
+def terms_newest_first(student):
+	"""A student's submitted terms, newest first, worked out here rather than by
+	the code under test, so a test cannot agree with it by sharing its mistake."""
+	terms = {}
+	for row in frappe.get_all(
+		"Program Enrollment",
+		filters={"student": student, "docstatus": 1, "academic_term": ["is", "set"]},
+		fields=["academic_year", "academic_term"],
+	):
+		terms.setdefault(row.academic_term, row)
+	return sorted(
+		terms.values(),
+		key=lambda row: frappe.db.get_value("Academic Term", row.academic_term, "term_start_date"),
+		reverse=True,
+	)
+
+
+class TestTheGradesPageOpensOnTheTermWithResults(IntegrationTestCase):
+	"""The terms a student can pick, and the one the page opens on: the newest
+	with anything released, the semester mark included."""
+
+	def setUp(self):
+		needs_doctype(self, "Program Enrollment", "Academic Term", "Progress Report Issue Date")
+		from education_extension.education_extension.doctype.progress_report_issue_date.progress_report_issue_date import (
+			is_released,
+		)
+
+		self.is_released = is_released
+		for student in frappe.db.sql_list(
+			"""select pe.student from `tabProgram Enrollment` pe join `tabStudent` s on s.name = pe.student
+			   where pe.docstatus = 1 and ifnull(pe.academic_term, '') != '' and ifnull(s.user, '') != ''
+			   group by pe.student having count(distinct pe.academic_term) > 1"""
+		):
+			self.student, self.user = student, frappe.db.get_value("Student", student, "user")
+			self.newest, self.previous = terms_newest_first(student)[:2]
+			break
+		else:
+			self.skipTest("no student with a portal account is enrolled in more than one term")
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback()
+
+	def terms(self):
+		from education_extension.education_extension.marking import get_student_terms
+
+		frappe.set_user(self.user)
+		try:
+			return get_student_terms()
+		finally:
+			frappe.set_user("Administrator")
+
+	def hold_back(self, term, kinds):
+		for name in frappe.get_all(
+			"Progress Report Issue Date",
+			filters={"academic_term": term.academic_term, "issue_date_for": ["in", kinds], "docstatus": 1},
+			pluck="name",
+		):
+			frappe.db.set_value("Progress Report Issue Date", name, "released_to_students_at", "2099-01-01 00:00:00")
+
+	def anything_out(self, term):
+		return any(
+			self.is_released(term.academic_year, term.academic_term, kind)
+			for kind in (report.ISSUE_DATE_STANDARD, report.ISSUE_DATE_SEMESTER_MARK)
+		)
+
+	def test_every_enrolled_term_is_offered_once_oldest_first(self):
+		offered = [term.academic_term for term in self.terms()["terms"]]
+		enrolled = frappe.db.sql_list(
+			"""select distinct academic_term from `tabProgram Enrollment`
+			   where student = %s and docstatus = 1 and ifnull(academic_term, '') != ''""",
+			self.student,
+		)
+		self.assertEqual(sorted(offered), sorted(enrolled))
+		self.assertEqual(len(offered), len(set(offered)))
+		starts = [frappe.db.get_value("Academic Term", t, "term_start_date") for t in offered]
+		self.assertEqual(starts, sorted(starts))
+
+	def test_it_opens_on_the_newest_term_with_anything_out(self):
+		if not self.anything_out(self.newest):
+			self.skipTest("the newest term here has nothing out yet")
+		self.assertEqual(self.terms()["default"].academic_term, self.newest.academic_term)
+
+	def test_a_semester_mark_out_on_its_own_is_enough(self):
+		"""While the exams are marked, the semester mark is the newest thing a
+		student has to see, so the page opens on it."""
+		self.hold_back(self.newest, [report.ISSUE_DATE_STANDARD])
+		if not self.is_released(self.newest.academic_year, self.newest.academic_term, report.ISSUE_DATE_SEMESTER_MARK):
+			self.skipTest("the newest term here has no semester mark out")
+		self.assertEqual(self.terms()["default"].academic_term, self.newest.academic_term)
+
+	def test_a_term_with_nothing_out_is_passed_over(self):
+		self.hold_back(self.newest, [report.ISSUE_DATE_STANDARD, report.ISSUE_DATE_SEMESTER_MARK])
+		if not self.anything_out(self.previous):
+			self.skipTest("the term before the newest has nothing out either")
+		self.assertEqual(self.terms()["default"].academic_term, self.previous.academic_term)
+
+	def test_nobody_but_a_student_gets_terms(self):
+		from education_extension.education_extension.marking import get_student_terms
+
+		self.assertEqual(get_student_terms(), {"terms": [], "default": None})
+
+
 class TestEverySittingCanBeReleased(FrappeTestCase):
 	"""Publication is decided per sitting, so every sitting needs a kind of
 	issue date to be published under — otherwise marks for it are recorded, and
@@ -1296,6 +1399,7 @@ def run_tests(verbosity=2):
 		TestSheetsAndSittings,
 		TestLegacyFallbackShape,
 		TestSpecialDispensationCapsTheFinalMark,
+		TestTheGradesPageOpensOnTheTermWithResults,
 		TestEverySittingCanBeReleased,
 		TestTheSemesterMarkCanGoOutOnItsOwn,
 		TestTheGradesPageNamesModulesWithNoResults,

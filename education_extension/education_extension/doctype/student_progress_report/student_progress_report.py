@@ -55,6 +55,38 @@ NO_ORAL_EXAM = {"CLT1101"}
 class StudentProgressReport(Document):
 	pass
 
+
+@frappe.whitelist()
+def latest_enrollment(student):
+	"""The academic year and term to fill in when a student is picked: their
+	most recent submitted enrolment.
+
+	The form used to ask the education app's `get_current_enrollment`, which
+	answers with the *oldest* enrolment in a year that has not ended. From the
+	second semester on that is the first semester, so every report defaulted to
+	results already printed months before; it also counted drafts and cancelled
+	enrolments, and found nothing at all for a student whose last year is over.
+
+	Ordered by when the term starts, falling back to when the enrolment was made
+	for one without a term, so an enrolment entered late for an earlier term
+	does not jump ahead of the current one.
+	"""
+	frappe.has_permission("Student Progress Report", ptype="read", throw=True)
+
+	rows = frappe.db.sql(
+		"""
+		select pe.academic_year, pe.academic_term, pe.student_name
+		from `tabProgram Enrollment` pe
+		left join `tabAcademic Term` term on term.name = pe.academic_term
+		where pe.student = %(student)s and pe.docstatus = 1
+		order by term.term_start_date is null, term.term_start_date desc, pe.creation desc
+		limit 1
+		""",
+		{"student": student},
+		as_dict=True,
+	)
+	return rows[0] if rows else None
+
 @frappe.whitelist()
 def preview_progress_report(doc):
     # Whitelisting opens an endpoint to every logged-in user; it does not apply

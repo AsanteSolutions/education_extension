@@ -42,26 +42,23 @@ frappe.ui.form.on('Student Progress Report', {
 		})
 	},
 
+	// The student's latest term, not the education app's "current enrolment",
+	// which is their oldest in a year that has not ended -- the first semester,
+	// all through the second. Asked of this app so the rule lives in one place.
 	student: function (frm) {
-		if (frm.doc.student) {
-			frappe.call({
-				method: 'education.education.api.get_current_enrollment',
-				args: {
-					student: frm.doc.student,
-					academic_year: frm.doc.academic_year,
-				},
-				callback: function (r) {
-					if (r) {
-						console.log(r.message)
-						$.each(r.message, function (i, d) {
-							if (frm.fields_dict.hasOwnProperty(i)) {
-								frm.set_value(i, d)
-							}
-						})
-					}
-				},
-			})
-		}
+		if (!frm.doc.student) return
+		frappe.call({
+			method: 'education_extension.education_extension.doctype.student_progress_report.student_progress_report.latest_enrollment',
+			args: { student: frm.doc.student },
+			callback: function (r) {
+				const enrollment = r.message
+				if (!enrollment) return
+				// The year first: the term's picker is filtered by it.
+				frm.set_value('academic_year', enrollment.academic_year)
+				frm.set_value('academic_term', enrollment.academic_term)
+				if (enrollment.student_name) frm.set_value('student_name', enrollment.student_name)
+			},
+		})
 	},
 })
 

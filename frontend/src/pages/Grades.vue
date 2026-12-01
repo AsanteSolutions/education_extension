@@ -65,6 +65,14 @@
 		</div>
 	</div>
 </template>
+<script>
+// The term the student last chose, kept for as long as the portal stays open.
+// Module scope rather than component state: the page is unmounted whenever the
+// student goes to another page, and coming back used to drop them on a
+// different term from the one they had been reading.
+const remembered = { term: '' }
+</script>
+
 <script setup>
 import {
 	Dropdown,
@@ -72,19 +80,18 @@ import {
 	FeatherIcon,
 	ListView,
 	createListResource,
-	createResource,
+	frappeRequest,
 } from 'frappe-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { studentStore } from '@/stores/student'
 import MissingData from '@/components/MissingData.vue'
 
-const { getCurrentProgram, getStudentInfo } = studentStore()
+const { getStudentInfo } = studentStore()
 
-// Held as refs, not unwrapped here: the store fills these in from its own
+// Held as a ref, not unwrapped here: the store fills it in from its own
 // request and replaces the object when it lands, so reading `.value` once at
 // setup would pin whatever happened to be there at the time.
 const studentInfo = getStudentInfo()
-const currentProgram = getCurrentProgram()
 const student = computed(() => studentInfo.value?.name)
 
 const allTerms = ref([])
@@ -93,10 +100,14 @@ const selectedTerm = ref('')
 // The finished table, worked out on the server. The marks used to be calculated
 // here, which meant the weightings and the course rules existed a second time in
 // JavaScript and could drift from the ones the printed report uses.
-const grades = createResource({
-	url: 'education_extension.education_extension.marking.get_student_grades',
-	auto: false,
-})
+//
+// Fetched by hand rather than through createResource, which keeps whichever
+// response lands last. Opening the page asked for one term and a student who
+// picked another before it answered got the slow answer drawn under the term
+// they had picked -- the second semester's name over the first semester's
+// modules, which read as modules vanishing and coming back.
+const grades = reactive({ data: null, loading: false, fetched: false, error: null })
+let latestRequest = 0
 
 // The terms on offer are the ones the student is actually enrolled for, not
 // every Academic Term on the site. A student can hold more than one enrolment
@@ -118,19 +129,23 @@ const enrollments = createListResource({
 			}
 		}
 
-		allTerms.value = [...byTerm.keys()]
-			// The docname sorts by year and then term, so this is chronological.
-			.sort()
-			.map((term) => ({
-				label: term,
-				onClick: () => {
-					if (selectedTerm.value === term) return
-					loadTerm(byTerm.get(term), term)
-				},
-			}))
+		// The docname sorts by year and then term, so this is chronological.
+		const terms = [...byTerm.keys()].sort()
+		allTerms.value = terms.map((term) => ({
+			label: term,
+			onClick: () => {
+				if (selectedTerm.value === term) return
+				loadTerm(byTerm.get(term), term)
+			},
+		}))
 
-		const { academic_year, academic_term } = currentProgram.value || {}
-		if (academic_term) loadTerm(academic_year, academic_term)
+		// The latest term, unless the student has already chosen one. It used to
+		// be the store's current programme, which the education app works out as
+		// the *oldest* enrolment in a year that has not ended -- so from the
+		// second semester on, the page opened on the first semester every time
+		// and a student had to find their current marks in the dropdown again.
+		const term = terms.includes(remembered.term) ? remembered.term : terms[terms.length - 1]
+		if (term) loadTerm(byTerm.get(term), term)
 	},
 })
 
@@ -147,13 +162,33 @@ watch(
 )
 
 // Selects a term and refetches the table for it, so what is on screen always
-// matches the selection.
-const loadTerm = (academic_year, academic_term) => {
+// matches the selection: an answer for a term the student has since moved away
+// from is dropped when it lands.
+const loadTerm = async (academic_year, academic_term) => {
 	selectedTerm.value = academic_term
+	remembered.term = academic_term
 	if (!student.value) return
 
-	grades.update({ params: { academic_year: academic_year, academic_term: academic_term } })
-	grades.reload()
+	const request = ++latestRequest
+	grades.loading = true
+	grades.error = null
+	try {
+		const data = await frappeRequest({
+			url: 'education_extension.education_extension.marking.get_student_grades',
+			params: { academic_year: academic_year, academic_term: academic_term },
+		})
+		if (request !== latestRequest) return
+		grades.data = data
+	} catch (error) {
+		if (request !== latestRequest) return
+		grades.data = null
+		grades.error = error
+	} finally {
+		if (request === latestRequest) {
+			grades.loading = false
+			grades.fetched = true
+		}
+	}
 }
 
 const tableRows = computed(() => grades.data?.rows || [])

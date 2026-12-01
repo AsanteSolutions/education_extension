@@ -15,6 +15,7 @@
   "sitting",
   "student_group",
   "mark_scheme",
+  "special_dispensation",
   "workflow_state",
   "amended_from",
   "section_break_entries",
@@ -112,6 +113,14 @@
    "label": "Mark Scheme",
    "options": "Course Mark Scheme",
    "read_only": 1
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.sitting == 'Main'",
+   "description": "Run as a special dispensation module: every student's final mark on this sheet is capped at 50%. The semester mark and the marks themselves are not changed. Fixed once the sheet is approved.",
+   "fieldname": "special_dispensation",
+   "fieldtype": "Check",
+   "label": "Special Dispensation"
   },
   {
    "allow_on_submit": 1,
@@ -292,7 +301,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-11-09 09:10:00.000000",
+ "modified": "2026-12-01 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Education Extension",
  "name": "Course Mark Sheet",

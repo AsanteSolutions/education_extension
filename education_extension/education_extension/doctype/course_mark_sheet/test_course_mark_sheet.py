@@ -1321,6 +1321,164 @@ class TestTheGridAsksForTheSheetByName(FrappeTestCase):
 		self.assertIsInstance(self.by_name("mark_totals", {"changes": []}), dict)
 
 
+class TestASpecialDispensationSheet(FrappeTestCase):
+	"""An approved main sheet run under special dispensation, read by everything
+	that shows a final mark: each caps it at 50, students see only the capped
+	mark, and staff see what it was capped from."""
+
+	def setUp(self):
+		from education_extension.education_extension.marking import course_marks
+
+		self.sheet = None
+		for name in frappe.get_all(
+			"Course Mark Sheet",
+			filters={"sitting": "Main", "docstatus": 1},
+			pluck="name",
+			order_by="creation desc",
+		):
+			doc = frappe.get_doc("Course Mark Sheet", name)
+			rows = course_marks(doc.course, doc.academic_year, doc.academic_term)["rows"]
+			high = [row for row in rows if row["final_mark"] != "-" and float(row["final_mark"]) > 50]
+			if high and frappe.db.get_value("Student", high[0]["student"], "user"):
+				self.sheet, self.uncapped, self.student = doc, {r["student"]: r for r in rows}, high[0]["student"]
+				break
+		if not self.sheet:
+			self.skipTest("no approved main sheet here has a final mark above 50")
+
+		frappe.db.savepoint("special_dispensation_test")
+		# Set directly: the flag is fixed on an approved sheet, which is the
+		# point of one of the tests below, and these are about what reads it.
+		frappe.db.set_value("Course Mark Sheet", self.sheet.name, "special_dispensation", 1)
+		self.sheet.reload()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback(save_point="special_dispensation_test")
+
+	def course_rows(self):
+		from education_extension.education_extension.marking import course_marks
+
+		rows = course_marks(self.sheet.course, self.sheet.academic_year, self.sheet.academic_term)["rows"]
+		return {row["student"]: row for row in rows}
+
+	def portal_row(self):
+		from education_extension.education_extension.marking import get_student_grades
+
+		frappe.set_user(frappe.db.get_value("Student", self.student, "user"))
+		try:
+			grades = get_student_grades(self.sheet.academic_year, self.sheet.academic_term)
+		finally:
+			frappe.set_user("Administrator")
+		return next(row for row in grades["rows"] if row["course"] == self.sheet.course)
+
+	def test_every_final_mark_above_the_cap_is_capped_and_none_below_moves(self):
+		for student, row in self.course_rows().items():
+			before = self.uncapped[student]["final_mark"]
+			with self.subTest(student=student):
+				if before != "-" and float(before) > 50:
+					self.assertEqual(row["final_mark"], "50")
+					self.assertEqual(row["uncapped_final_mark"], before)
+				else:
+					self.assertEqual(row["final_mark"], before)
+					self.assertEqual(row["uncapped_final_mark"], "")
+				self.assertEqual(row["dp"], self.uncapped[student]["dp"], "the semester mark moved")
+
+	def test_the_student_sees_the_capped_mark_and_only_that(self):
+		row = self.portal_row()
+		self.assertEqual(row["final_mark"], "50%")
+		self.assertEqual(row["dp"], f"{self.uncapped[self.student]['dp']}%")
+		self.assertNotIn(self.uncapped[self.student]["final_mark"] + "%", row.values())
+		self.assertFalse([key for key in row if "uncapped" in key])
+
+	def test_the_progress_report_prints_the_capped_mark(self):
+		from education_extension.education_extension.marking import final_marks
+
+		marks = final_marks(self.student, self.sheet.academic_year, self.sheet.academic_term)
+		self.assertEqual(marks[self.sheet.course], "50")
+
+	def test_the_sheet_shows_it_with_what_it_was_capped_from(self):
+		totals = self.sheet.mark_totals()[self.student]
+		self.assertEqual(totals["final_mark"], "50")
+		self.assertEqual(totals["uncapped_final_mark"], self.uncapped[self.student]["final_mark"])
+
+		grid = self.sheet.mark_grid()
+		row = next(r for r in grid["rows"] if r["student"] == self.student)
+		self.assertEqual((row["final_mark"], row["uncapped_final_mark"]), ("50", totals["uncapped_final_mark"]))
+		self.assertEqual(grid["special_dispensation"], {"cap": "50"})
+
+		html = frappe.get_print("Course Mark Sheet", self.sheet.name, print_format="Course Mark Sheet Grid")
+		self.assertIn("Special dispensation.", html)
+		self.assertIn('<span class="uncapped">({0}%)</span>'.format(totals["uncapped_final_mark"]), html)
+
+	def test_the_course_results_report_adds_a_before_cap_column(self):
+		from education_extension.education_extension.report.course_results.course_results import execute
+
+		filters = {
+			"course": self.sheet.course,
+			"academic_year": self.sheet.academic_year,
+			"academic_term": self.sheet.academic_term,
+		}
+		columns, rows = execute(filters)
+		fieldnames = [c["fieldname"] for c in columns]
+		self.assertEqual(fieldnames[fieldnames.index("final_mark") + 1], "uncapped_final_mark")
+		row = next(r for r in rows if r["student"] == self.student)
+		self.assertEqual((row["final_mark"], row["uncapped_final_mark"]), ("50", self.uncapped[self.student]["final_mark"]))
+
+		frappe.db.set_value("Course Mark Sheet", self.sheet.name, "special_dispensation", 0)
+		columns, _rows = execute(filters)
+		self.assertNotIn("uncapped_final_mark", [c["fieldname"] for c in columns])
+
+	def test_taking_the_flag_off_restores_every_mark(self):
+		frappe.db.set_value("Course Mark Sheet", self.sheet.name, "special_dispensation", 0)
+		for student, row in self.course_rows().items():
+			self.assertEqual(row["final_mark"], self.uncapped[student]["final_mark"], student)
+
+	def test_the_flag_is_fixed_once_the_sheet_is_approved(self):
+		self.sheet.special_dispensation = 0
+		with self.assertRaises(frappe.UpdateAfterSubmitError):
+			self.sheet.save()
+
+
+class TestSettingSpecialDispensation(FrappeTestCase):
+	def tearDown(self):
+		frappe.db.rollback()
+
+	def test_only_a_main_sheet_takes_it(self):
+		doc = sheet_with([("STU-1", "Theory Exam", MARKED, 70, 0)])
+		doc.special_dispensation = 1
+		doc.validate_special_dispensation()
+
+		for sitting in ("Supplementary", AEGROTAT):
+			doc.sitting = sitting
+			with self.subTest(sitting=sitting), self.assertRaises(frappe.ValidationError):
+				doc.validate_special_dispensation()
+
+	def test_the_activity_says_when_it_goes_on_and_comes_off(self):
+		name = frappe.db.get_value("Course Mark Sheet", {"sitting": "Main", "docstatus": 0}, "name")
+		if not name:
+			self.skipTest("no draft main sheet on this site")
+
+		def said(text):
+			return frappe.db.exists(
+				"Comment",
+				{
+					"reference_doctype": "Course Mark Sheet",
+					"reference_name": name,
+					"comment_type": "Info",
+					"content": ["like", text + "%"],
+				},
+			)
+
+		doc = frappe.get_doc("Course Mark Sheet", name)
+		doc.special_dispensation = 1
+		doc.save()
+		self.assertTrue(said("Special dispensation set"))
+
+		doc.special_dispensation = 0
+		doc.save()
+		self.assertTrue(said("Special dispensation removed"))
+
+
 def run_tests(verbosity=2):
 	"""Run these from a console, since bench run-tests cannot bootstrap this site.
 
@@ -1340,6 +1498,8 @@ def run_tests(verbosity=2):
 		TestCorrectingAMarkSchemeAfterMarkingHasStarted,
 		TestThePrintedMarkSheet,
 		TestTheGridAsksForTheSheetByName,
+		TestASpecialDispensationSheet,
+		TestSettingSpecialDispensation,
 	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)

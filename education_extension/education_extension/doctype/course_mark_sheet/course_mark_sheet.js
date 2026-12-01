@@ -30,7 +30,24 @@ function sheet_call(frm, method, args) {
 }
 
 frappe.ui.form.on('Course Mark Sheet', {
+	// The tick is hidden off a main sheet, and the server refuses it there, so a
+	// sitting changed after ticking it would otherwise fail to save over a box
+	// nobody can see.
+	sitting: function (frm) {
+		if (frm.doc.sitting !== 'Main' && frm.doc.special_dispensation) {
+			frm.set_value('special_dispensation', 0)
+		}
+	},
+
 	refresh: function (frm) {
+		// Every final mark on the sheet is capped, and none of the marks show it,
+		// so it is said at the top rather than left to be noticed in the totals.
+		frm.set_intro(
+			frm.doc.special_dispensation
+				? __('Special dispensation: final marks on this sheet are capped.')
+				: '',
+			'orange',
+		)
 		if (frm.is_new()) return
 
 		if (ENTRY_STATES.includes(frm.doc.workflow_state)) {
@@ -487,10 +504,18 @@ function draw_mark_entry(frm, $wrapper, names) {
 					$wrapper.find('.total-cell').each(function () {
 						const $cell = $(this)
 						const row = totals[$cell.attr('data-student')]
-						const value = row && row[$cell.attr('data-kind')]
+						const kind = $cell.attr('data-kind')
+						const value = row && row[kind]
 						// A dash is what the server sends for a mark it cannot
 						// work out yet, so it is left reading as one.
-						$cell.text(value && value !== '-' ? value + '%' : '–')
+						let text = value && value !== '-' ? value + '%' : '–'
+						// Under special dispensation, what the marks came to
+						// before the cap, so the lecturer is not left wondering
+						// why a strong student reads 50.
+						if (kind === 'final_mark' && row && row.uncapped_final_mark) {
+							text += ' (' + row.uncapped_final_mark + '%)'
+						}
+						$cell.text(text)
 						$cell.toggleClass('text-muted', !value || value === '-')
 					})
 				})
@@ -726,6 +751,17 @@ function draw_qa_table(frm, $wrapper, data) {
 			: '<td class="text-center">' + shown + '</td>'
 	}
 
+	// The capped mark, with what it came to before the cap beside it.
+	const final_cell = (row) => {
+		if (!row.uncapped_final_mark) return cell(row.final_mark)
+		return (
+			'<td class="text-center" title="' +
+			__('Capped under special dispensation') +
+			'">' + escape(String(row.final_mark)) +
+			' <span class="text-muted small">(' + escape(String(row.uncapped_final_mark)) + ')</span></td>'
+		)
+	}
+
 	const body = data.rows
 		.map((row) => {
 			const sat = new Set(row.aegrotat || [])
@@ -746,18 +782,24 @@ function draw_qa_table(frm, $wrapper, data) {
 				examination
 					.map((c) => cell(row.scores[c.assessment_group], sat.has(c.assessment_group)))
 					.join('') +
-				cell(row.final_mark) +
+				final_cell(row) +
 				comment_cell(row.student, row.remark, false, editable) +
 				'</tr>'
 			)
 		})
 		.join('')
 
-	const note = aegrotat
-		? __('Marks sat at this sitting are shaded; the rest come from the main sheet.')
-		: data.moderated
-			? __('Showing moderated marks.')
-			: ''
+	const notes = [
+		aegrotat
+			? __('Marks sat at this sitting are shaded; the rest come from the main sheet.')
+			: data.moderated
+				? __('Showing moderated marks.')
+				: '',
+		data.rows.some((row) => row.uncapped_final_mark)
+			? __('Final marks are capped under special dispensation; the mark before the cap is in brackets.')
+			: '',
+	]
+	const note = notes.filter(Boolean).join(' ')
 
 	$wrapper.html(qa_shell(data, head, body, note))
 	bind_comment_links(frm, $wrapper, editable)

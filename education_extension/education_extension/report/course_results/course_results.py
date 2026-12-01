@@ -26,7 +26,21 @@ def execute(filters=None):
 		return columns_for([]), []
 
 	marks = course_marks(filters.course, filters.academic_year, filters.academic_term)
-	return columns_for(marks["criteria"]), rows_for(marks)
+	columns = columns_for(marks["criteria"])
+	# Only where something was capped: a column that is empty on every other
+	# course would be one more thing to explain.
+	if any(row.get("uncapped_final_mark") for row in marks["rows"]):
+		at = next(i for i, c in enumerate(columns) if c["fieldname"] == "final_mark") + 1
+		columns.insert(
+			at,
+			{
+				"fieldname": "uncapped_final_mark",
+				"label": _("Before Cap"),
+				"fieldtype": "Data",
+				"width": 100,
+			},
+		)
+	return columns, rows_for(marks)
 
 
 def columns_for(criteria):
@@ -72,6 +86,8 @@ def rows_for(marks):
 			"student_name": row["student_name"],
 			"dp": row["dp"],
 			"final_mark": row["final_mark"],
+			# What a special dispensation cap took the final mark down from.
+			"uncapped_final_mark": row.get("uncapped_final_mark", ""),
 			"supplementary": row["supplementary"],
 			"remark": row["remark"],
 			# The client script turns these into the links that open the comment

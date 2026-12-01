@@ -30,6 +30,7 @@ from education_extension.education_extension.marking import (
 	AEGROTAT,
 	MAIN,
 	NO_MARK,
+	SPECIAL_DISPENSATION_CAP,
 	SUPPLEMENTARY,
 )
 
@@ -143,6 +144,45 @@ class CourseMarkSheet(Document):
 		self.validate_no_duplicate_sheet()
 		self.validate_entries()
 		self.validate_marks_are_still_editable()
+		self.validate_special_dispensation()
+
+	def on_update(self):
+		self.record_special_dispensation_change()
+
+	def validate_special_dispensation(self):
+		"""Only a main sheet can be run under special dispensation.
+
+		The cap is on the module's final mark, and a re-sitting does not carry
+		one: a supplementary is reported as a mark of its own, and an aegrotat
+		paper completes the main sitting's result, so it is capped -- or not --
+		by the main sheet it completes.
+		"""
+		if self.special_dispensation and self.sitting != MAIN:
+			frappe.throw(
+				_("Special dispensation is set on the main sheet. A {0} sheet takes it from there.").format(
+					frappe.bold(self.sitting)
+				)
+			)
+
+	def record_special_dispensation_change(self):
+		"""Say so in the activity when the cap goes on or comes off.
+
+		It changes every final mark on the sheet without changing a single mark
+		entered, so nothing else on the form would show that it happened.
+		"""
+		before = self.get_doc_before_save()
+		was = bool(before and before.special_dispensation)
+		if bool(self.special_dispensation) == was:
+			return
+
+		self.add_comment(
+			"Info",
+			_("Special dispensation set: final marks on this sheet are capped at {0}%.").format(
+				f"{SPECIAL_DISPENSATION_CAP:g}"
+			)
+			if self.special_dispensation
+			else _("Special dispensation removed: final marks on this sheet are no longer capped."),
+		)
 
 	def before_submit(self):
 		"""Submission is the approval step. From here the sheet is the record of
@@ -492,7 +532,11 @@ class CourseMarkSheet(Document):
 			return {}
 
 		return {
-			row["student"]: {"dp": row["dp"], "final_mark": row["final_mark"]}
+			row["student"]: {
+				"dp": row["dp"],
+				"final_mark": row["final_mark"],
+				"uncapped_final_mark": row.get("uncapped_final_mark", ""),
+			}
 			for row in review["rows"]
 		}
 
@@ -603,6 +647,7 @@ class CourseMarkSheet(Document):
 			total = totals.get(row["student"]) or {}
 			row["dp"] = "?" if totals_failed else total.get("dp", NO_MARK)
 			row["final_mark"] = "?" if totals_failed else total.get("final_mark", NO_MARK)
+			row["uncapped_final_mark"] = "" if totals_failed else total.get("uncapped_final_mark", "")
 
 		def columns(groups):
 			return [
@@ -621,6 +666,11 @@ class CourseMarkSheet(Document):
 			# rule the entry grid and `mark_totals` go by.
 			"totals_apply": self.sitting != SUPPLEMENTARY,
 			"totals_failed": totals_failed,
+			# Printed as a note, with what the cap took each final mark down from
+			# beside it, so the paper says why a column of fifties is one.
+			"special_dispensation": (
+				{"cap": f"{SPECIAL_DISPENSATION_CAP:g}"} if self.special_dispensation else None
+			),
 			"rows": rows,
 			"entered": len(self.entries) - self.outstanding_count(),
 			"outstanding": self.outstanding_count(),
@@ -1337,6 +1387,9 @@ class CourseMarkSheet(Document):
 					"sitting": self.sitting,
 					"total_score": score,
 					"maximum_score": entry.maximum_score or 100,
+					# Read off the sheet the mark comes from, so a capped module
+					# reads as capped wherever its marks are added up.
+					"special_dispensation": self.special_dispensation,
 				}
 			)
 		return rows

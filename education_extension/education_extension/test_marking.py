@@ -24,6 +24,7 @@ from education_extension.education_extension.marking import (
 	LEGACY_EMPTY_KEYS,
 	MAIN,
 	NO_MARK,
+	SPECIAL_DISPENSATION_CAP,
 	SUPPLEMENTARY,
 	_course_remarks,
 	_merge_sheet_marks,
@@ -405,6 +406,68 @@ class TestLegacyFallbackShape(FrappeTestCase):
 		self.assertEqual(computed["dp"], 0.0)
 		self.assertFalse(computed["dp_complete"])
 
+
+
+class TestSpecialDispensationCapsTheFinalMark(FrappeTestCase):
+	"""A module run under special dispensation awards at most 50 as its final
+	mark. The flag travels on each mark a flagged sheet contributes, so the cap
+	is applied wherever marks are added up rather than by each reader."""
+
+	COURSE = "ANH1201 - Anatomy"
+
+	def marks(self, score, special, sitting=MAIN):
+		rows = results_for(self.COURSE, {row["assessment_group"]: score for row in scheme_for(self.COURSE)})
+		for row in rows:
+			row["sitting"] = sitting
+			row["special_dispensation"] = special
+		return rows
+
+	def test_a_final_mark_above_the_cap_comes_down_to_it(self):
+		computed = calculate_course_mark(scheme_for(self.COURSE), self.marks(70, 1))
+
+		self.assertEqual(computed["final_mark"], SPECIAL_DISPENSATION_CAP)
+		self.assertAlmostEqual(computed["uncapped_final_mark"], 70, places=6)
+		self.assertTrue(computed["special_dispensation"])
+
+	def test_the_semester_mark_is_left_alone(self):
+		computed = calculate_course_mark(scheme_for(self.COURSE), self.marks(70, 1))
+		self.assertAlmostEqual(computed["dp"], 70, places=6)
+
+	def test_a_final_mark_below_the_cap_is_unchanged(self):
+		computed = calculate_course_mark(scheme_for(self.COURSE), self.marks(42, 1))
+		self.assertAlmostEqual(computed["final_mark"], 42, places=6)
+		self.assertEqual(computed["final_mark"], computed["uncapped_final_mark"])
+
+	def test_nothing_is_capped_without_the_flag(self):
+		computed = calculate_course_mark(scheme_for(self.COURSE), self.marks(70, 0))
+		self.assertAlmostEqual(computed["final_mark"], 70, places=6)
+		self.assertFalse(computed["special_dispensation"])
+
+	def test_an_aegrotat_paper_completes_a_capped_result(self):
+		"""The aegrotat sheet carries no flag of its own; the main sheet it
+		completes does, and that is enough."""
+		criteria = scheme_for(self.COURSE)
+		main = [row for row in self.marks(80, 1) if row["assessment_group"] != "Theory Exam"]
+		aegrotat = [
+			row
+			for row in self.marks(80, 0, sitting=AEGROTAT)
+			if row["assessment_group"] == "Theory Exam"
+		]
+
+		computed = calculate_course_mark(criteria, main + aegrotat)
+		self.assertTrue(computed["exams_complete"])
+		self.assertEqual(computed["final_mark"], SPECIAL_DISPENSATION_CAP)
+
+	def test_the_legacy_calculation_caps_only_the_flagged_course(self):
+		"""The fallback marks several courses in one call, and only the one run
+		under special dispensation is capped."""
+		other = "ANH3506 - Herd Health"
+		flagged = self.marks(80, 1)
+		unflagged = results_for(other, {row["assessment_group"]: 80 for row in scheme_for(other)})
+
+		computed = legacy_course_marks(flagged + unflagged)
+		self.assertEqual(computed[self.COURSE]["final_mark"], SPECIAL_DISPENSATION_CAP)
+		self.assertAlmostEqual(computed[other]["final_mark"], 80, places=6)
 
 
 class TestEverySittingCanBeReleased(FrappeTestCase):
@@ -1232,6 +1295,7 @@ def run_tests(verbosity=2):
 		TestMarking,
 		TestSheetsAndSittings,
 		TestLegacyFallbackShape,
+		TestSpecialDispensationCapsTheFinalMark,
 		TestEverySittingCanBeReleased,
 		TestTheSemesterMarkCanGoOutOnItsOwn,
 		TestTheGradesPageNamesModulesWithNoResults,

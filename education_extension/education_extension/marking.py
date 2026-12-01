@@ -49,6 +49,13 @@ AEGROTAT_PREFIX = re.compile(r"^AEGRO(?:TAT)?[\s_-]*", re.IGNORECASE)
 # zero, which would read as a mark of nought.
 NO_MARK = "-"
 
+# The highest final mark a module run under special dispensation can award.
+# Set per sheet (`special_dispensation` on a main Course Mark Sheet) and carried
+# on each mark that sheet contributes, so every reader -- portal, printed
+# report, Course Results, the sheet's own review -- caps the same way without
+# asking the sheet.
+SPECIAL_DISPENSATION_CAP = 50.0
+
 
 def sitting_of(result):
 	"""What a mark counts towards, as (assessment, sitting).
@@ -220,18 +227,40 @@ def calculate_course_mark(criteria, results):
 		earned / total_weightage * 100 if (taken_out_of_play and total_weightage) else earned
 	)
 
-	return {
-		"dp": dp,
-		"final_mark": final_mark,
-		"dp_complete": not missing_coursework,
-		"exams_complete": not missing_examination,
-		"missing": missing,
-		"unmarked": unmarked,
-		"failed_subminima": failed_subminima,
-		# Groups the student has a mark for that the scheme does not weight. They
-		# contribute nothing, and are surfaced rather than silently dropped.
-		"unscheduled": sorted(set(resolved) - matched),
-	}
+	return apply_special_dispensation(
+		{
+			"dp": dp,
+			"final_mark": final_mark,
+			"dp_complete": not missing_coursework,
+			"exams_complete": not missing_examination,
+			"missing": missing,
+			"unmarked": unmarked,
+			"failed_subminima": failed_subminima,
+			# Groups the student has a mark for that the scheme does not weight. They
+			# contribute nothing, and are surfaced rather than silently dropped.
+			"unscheduled": sorted(set(resolved) - matched),
+		},
+		results,
+	)
+
+
+def apply_special_dispensation(computed, results):
+	"""Cap the final mark where the results come from a special dispensation run.
+
+	The final mark only: the semester mark is what the coursework came to and
+	is left alone, and so are the marks themselves. What the calculation came
+	to is kept as `uncapped_final_mark`, because staff checking the sheet need
+	to see what the cap took away -- students see the capped mark alone.
+
+	Applied to the raw number, before any rounding, so 62.4 becomes 50 rather
+	than 62 becoming 50 after the fact; below the cap nothing changes.
+	"""
+	special = any(sbool(row.get("special_dispensation")) for row in results)
+	computed["special_dispensation"] = special
+	computed["uncapped_final_mark"] = computed["final_mark"]
+	if special and computed["final_mark"] > SPECIAL_DISPENSATION_CAP:
+		computed["final_mark"] = SPECIAL_DISPENSATION_CAP
+	return computed
 
 
 def _field(row, name, default=None):
@@ -269,10 +298,14 @@ def legacy_course_marks(results):
 	"""
 	computed = calculate_final_results_detailed([_out_of_a_hundred(row) for row in results])
 
-	for marks in computed.values():
+	for course, marks in computed.items():
 		marks["scheme"] = None
 		for key in LEGACY_EMPTY_KEYS:
 			marks.setdefault(key, [])
+		# The same cap as the scheme calculation. A sheet always carries a scheme,
+		# but the scheme it was stamped with can be cancelled with no successor,
+		# and its marks then land here.
+		apply_special_dispensation(marks, [row for row in results if row.get("course") == course])
 
 	return computed
 
@@ -361,7 +394,8 @@ def _sheet_mark_rows(condition, params):
 		"""
 		select entry.student, sheet.course, entry.assessment_group, entry.status,
 		       entry.raw_score, entry.moderated_score, entry.maximum_score,
-		       sheet.moderation_method, sheet.sitting, criterion.component
+		       sheet.moderation_method, sheet.sitting, sheet.special_dispensation,
+		       criterion.component
 		from `tabCourse Mark Sheet Entry` entry
 		join `tabCourse Mark Sheet` sheet on sheet.name = entry.parent
 		left join `tabCourse Mark Scheme Criterion` criterion
@@ -417,6 +451,7 @@ def get_sheet_marks(student, academic_term):
 				"sitting": row.sitting,
 				"total_score": score,
 				"maximum_score": row.maximum_score or 100,
+				"special_dispensation": row.special_dispensation,
 			}
 		)
 	return by_course
@@ -655,6 +690,7 @@ def get_course_results(course, academic_term):
 				"sitting": row.sitting,
 				"total_score": score,
 				"maximum_score": row.maximum_score or 100,
+				"special_dispensation": row.special_dispensation,
 			}
 		)
 	return _merge_sheet_marks(by_student, from_sheet)
@@ -726,6 +762,13 @@ def review_rows(course, academic_term, criteria, by_student):
 				"scores": scores,
 				"dp": round_half_up(computed["dp"]) if computed and computed["dp_complete"] else NO_MARK,
 				"final_mark": round_half_up(computed["final_mark"]) if complete else NO_MARK,
+				# What the cap took the final mark down from, for the staff who
+				# check it; empty where nothing was capped.
+				"uncapped_final_mark": (
+					round_half_up(computed["uncapped_final_mark"])
+					if complete and computed["final_mark"] != computed["uncapped_final_mark"]
+					else ""
+				),
 				"supplementary": _supplementary_for(results),
 				"remark": comments.get(student, ""),
 				"supp_remark": supp_comments.get(student, ""),

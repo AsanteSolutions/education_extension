@@ -73,6 +73,18 @@ ABSENT = "Absent"
 SUPPLEMENTARY_COMMENT = "SUPP"
 AEGROTAT_COMMENT = "AEGRO"
 
+# What an addendum takes from the sheet it adds to: everything that decides
+# which students belong and what their marks come to.
+ADDENDUM_COPIES = (
+	"course",
+	"academic_year",
+	"academic_term",
+	"sitting",
+	"student_group",
+	"mark_scheme",
+	"special_dispensation",
+)
+
 def entry_key(student, assessment_group):
 	"""Identifies a cell on the sheet.
 
@@ -145,9 +157,194 @@ class CourseMarkSheet(Document):
 		self.validate_entries()
 		self.validate_marks_are_still_editable()
 		self.validate_special_dispensation()
+		self.validate_addendum()
+		self.validate_each_student_is_on_one_sheet()
 
 	def on_update(self):
 		self.record_special_dispensation_change()
+
+	def on_submit(self):
+		self.record_addendum_on_the_original()
+
+	def before_cancel(self):
+		# An addendum links to the sheet it adds to, and Frappe would otherwise
+		# refuse to cancel that sheet while the addendum stands -- forcing the
+		# addendum's students to be cancelled too, and their marks typed again,
+		# every time the original is corrected. The addendum stays the record
+		# for its students; the original's amendment leaves them off.
+		#
+		# Set on the instance: Frappe reads it with `doc.get`, which does not
+		# see a class attribute.
+		self.ignore_linked_doctypes = ("Course Mark Sheet",)
+
+	# -- addenda -------------------------------------------------------------
+	#
+	# A student left off a sheet that has since been approved has no marks for
+	# the course, and the approved sheet cannot take them: its marks are fixed,
+	# and cancelling it to amend takes every other student's result down until
+	# the amendment is approved again. An addendum is a second sheet for the
+	# same course, term and sitting that carries only the students missing from
+	# the first. It goes through the same entry, checking and approval, and
+	# every reader already gathers marks from every approved sheet for a course,
+	# so once it is approved its students read exactly as if they had been on
+	# the original all along.
+
+	def validate_addendum(self):
+		"""An addendum is the original sheet's course, marked the same way.
+
+		Everything that decides what a mark comes to is the original's: the
+		scheme, the cap, the sitting. A late student marked under different
+		weightings from the rest of their class would have a result nobody else
+		in it could have got.
+		"""
+		if not self.addendum_to:
+			return
+
+		original = frappe.db.get_value(
+			"Course Mark Sheet",
+			self.addendum_to,
+			[*ADDENDUM_COPIES, "docstatus", "addendum_to"],
+			as_dict=True,
+		)
+		if not original:
+			frappe.throw(_("{0} is not a Course Mark Sheet.").format(frappe.bold(self.addendum_to)))
+		if original.addendum_to:
+			frappe.throw(
+				_("{0} is itself an addendum. Add to {1}, the sheet it adds to.").format(
+					frappe.bold(self.addendum_to), frappe.bold(original.addendum_to)
+				)
+			)
+		# Only while this one is still being marked. An approved addendum stays
+		# the record for its students whatever later happens to the original --
+		# and an amendment of the original leaves them off, because they are on
+		# a live sheet already.
+		if self.docstatus == 0 and original.docstatus != 1:
+			frappe.throw(
+				_("{0} is not approved, so it is not closed to anyone: generate its entries again instead of adding to it.").format(
+					frappe.bold(self.addendum_to)
+				)
+				if original.docstatus == 0
+				else _("{0} has been cancelled. Its amendment takes these students, not an addendum.").format(
+					frappe.bold(self.addendum_to)
+				)
+			)
+
+		for fieldname in ADDENDUM_COPIES:
+			if (self.get(fieldname) or None) != (original.get(fieldname) or None):
+				frappe.throw(
+					_("An addendum takes its {0} from {1}, which has {2}.").format(
+						frappe.bold(self.meta.get_label(fieldname)),
+						frappe.bold(self.addendum_to),
+						frappe.bold(original.get(fieldname) or _("none")),
+					)
+				)
+
+	def validate_each_student_is_on_one_sheet(self):
+		"""A student's marks for a course and sitting live on one sheet.
+
+		The readers add up every approved sheet for a course, so the same
+		student on two of them would have both sets of marks counted. Nothing
+		else stops it once a course can have an addendum.
+		"""
+		elsewhere = self.students_on_other_sheets({entry.student for entry in self.entries})
+		if elsewhere:
+			student, sheet = sorted(elsewhere.items())[0]
+			frappe.throw(
+				_("{0} already has marks for {1} on {2}. {3} student(s) on this sheet are on another one.").format(
+					frappe.bold(student), frappe.bold(self.course), frappe.bold(sheet), len(elsewhere)
+				)
+			)
+
+	def students_on_other_sheets(self, students=None):
+		"""{student: sheet} for students on another live sheet for this course,
+		term and sitting. Limited to `students` when given."""
+		if students is not None and not students:
+			return {}
+
+		conditions = ""
+		params = {
+			"course": self.course,
+			"academic_term": self.academic_term,
+			"sitting": self.sitting,
+			"name": self.name or "",
+		}
+		if students is not None:
+			conditions = "and entry.student in %(students)s"
+			params["students"] = tuple(students)
+
+		return dict(
+			frappe.db.sql(
+				"""
+				select entry.student, sheet.name
+				from `tabCourse Mark Sheet Entry` entry
+				join `tabCourse Mark Sheet` sheet on sheet.name = entry.parent
+				where entry.parenttype = 'Course Mark Sheet'
+				  and sheet.course = %(course)s
+				  and sheet.academic_term = %(academic_term)s
+				  and sheet.sitting = %(sitting)s
+				  and sheet.docstatus < 2
+				  and sheet.name != %(name)s
+				  {conditions}
+				""".format(conditions=conditions),
+				params,
+			)
+		)
+
+	def original_moderation(self):
+		"""(method, value) of the sheet this one adds to."""
+		method, value = frappe.db.get_value(
+			"Course Mark Sheet", self.addendum_to, ["moderation_method", "moderation_value"]
+		)
+		if method not in (MODERATION_LINEAR, MODERATION_FLAT):
+			return MODERATION_NONE, 0
+		return method, flt(value)
+
+	def validate_addendum_moderation(self):
+		"""A late student is moderated with their class, or not at all.
+
+		Moderation adjusts a cohort, and these students are part of the cohort
+		the original sheet moderated. Checked at approval because moderation is
+		taken off whenever a mark changes, so only here is it final.
+		"""
+		problem = self.addendum_moderation_problem(self.moderation_method, self.moderation_value)
+		if problem:
+			frappe.throw(problem)
+
+	def addendum_moderation_problem(self, method, value):
+		"""Why moderating by (method, value) would set these students apart
+		from their class, or None where it would not."""
+		if not self.addendum_to:
+			return None
+
+		wanted = self.original_moderation()
+		have = (
+			(method, flt(value)) if method in (MODERATION_LINEAR, MODERATION_FLAT) else (MODERATION_NONE, 0)
+		)
+		if have == wanted:
+			return None
+
+		if wanted[0] == MODERATION_NONE:
+			return _(
+				"{0} was approved without moderation, so this addendum is not moderated either."
+			).format(frappe.bold(self.addendum_to))
+		return _("{0} was moderated by {1} of {2}, and this addendum has to be moderated the same way.").format(
+			frappe.bold(self.addendum_to), frappe.bold(wanted[0]), frappe.bold(f"{wanted[1]:g}")
+		)
+
+	def record_addendum_on_the_original(self):
+		"""Say on the original sheet that some of its course's marks are elsewhere.
+
+		Anyone reading the original would otherwise take it for the whole class.
+		"""
+		if not self.addendum_to:
+			return
+		students = sorted({entry.student for entry in self.entries})
+		frappe.get_doc("Course Mark Sheet", self.addendum_to).add_comment(
+			"Info",
+			_("Addendum {0} approved: marks for {1} student(s) added: {2}.").format(
+				self.name, len(students), ", ".join(students)
+			),
+		)
 
 	def validate_special_dispensation(self):
 		"""Only a main sheet can be run under special dispensation.
@@ -191,6 +388,7 @@ class CourseMarkSheet(Document):
 		self.validate_it_came_through_the_workflow()
 		self.validate_every_mark_accounted_for()
 		self.validate_every_student_has_a_comment()
+		self.validate_addendum_moderation()
 		self.approved_by = frappe.session.user
 
 	def validate_it_came_through_the_workflow(self):
@@ -229,6 +427,12 @@ class CourseMarkSheet(Document):
 		self.mark_scheme = scheme.name
 
 	def validate_no_duplicate_sheet(self):
+		# An addendum is a second sheet by design, and does not count against
+		# the original either: an amendment of a cancelled original is still
+		# the course's one main sheet, with the addendum's students left off it
+		# by `validate_each_student_is_on_one_sheet`.
+		if self.addendum_to:
+			return
 		existing = frappe.get_all(
 			"Course Mark Sheet",
 			filters={
@@ -237,6 +441,7 @@ class CourseMarkSheet(Document):
 				"sitting": self.sitting,
 				"docstatus": ["<", 2],
 				"name": ["!=", self.name],
+				"addendum_to": ["is", "not set"],
 			},
 			pluck="name",
 			limit=1,
@@ -915,21 +1120,11 @@ class CourseMarkSheet(Document):
 		"""
 		from education_extension.education_extension.marking import review_rows
 
-		main = frappe.get_all(
-			"Course Mark Sheet",
-			filters={
-				"course": self.course,
-				"academic_term": self.academic_term,
-				"sitting": MAIN,
-				"docstatus": ["<", 2],
-			},
-			pluck="name",
-			limit=1,
-		)
+		main = self.main_sheets()
 
 		by_student = {}
-		if main:
-			for row in frappe.get_doc("Course Mark Sheet", main[0]).marks():
+		for name in main:
+			for row in frappe.get_doc("Course Mark Sheet", name).marks():
 				by_student.setdefault(row["student"], []).append(row)
 
 		sourced_here = {}
@@ -954,7 +1149,7 @@ class CourseMarkSheet(Document):
 		if self.workflow_state not in ENTRY_STATES:
 			frappe.throw(_("Entries can only be generated while the sheet is awaiting or in entry."))
 
-		wanted = self.wanted_entries()
+		wanted = self.unclaimed_entries()
 		if not wanted:
 			frappe.throw(self.nothing_to_generate_message())
 
@@ -992,6 +1187,11 @@ class CourseMarkSheet(Document):
 		could move it afterwards, so a sheet went on being marked against a
 		scheme somebody had already withdrawn.
 		"""
+		# An addendum is marked against the original's scheme whatever has
+		# happened to the scheme since, so its students are weighted like the
+		# class they were left out of.
+		if self.addendum_to:
+			return None
 		current = get_scheme(self.course, self.academic_year)
 		if not current or current.name == self.mark_scheme:
 			return None
@@ -1046,6 +1246,10 @@ class CourseMarkSheet(Document):
 				)
 			)
 
+		if self.addendum_to:
+			frappe.throw(
+				_("An addendum is marked against the scheme of {0}.").format(frappe.bold(self.addendum_to))
+			)
 		change = self.scheme_change()
 		if not change:
 			frappe.throw(_("This sheet is already on the current mark scheme."))
@@ -1110,6 +1314,18 @@ class CourseMarkSheet(Document):
 			_("{0} is not a sitting a sheet can be generated for.").format(frappe.bold(self.sitting))
 		)
 
+	def unclaimed_entries(self):
+		"""`wanted_entries`, less the students another live sheet already has.
+
+		On an addendum, that is precisely the students the original missed. On
+		any other sheet there is normally no other sheet, so it changes nothing
+		-- except on the amendment of an original that has an addendum, which
+		would otherwise take the addendum's students a second time.
+		"""
+		wanted = self.wanted_entries()
+		taken = self.students_on_other_sheets({student for student, _group in wanted})
+		return [(student, group) for student, group in wanted if student not in taken]
+
 	def supplementary_students(self):
 		"""Everyone QA has given the SUPP comment for this course and term.
 
@@ -1134,6 +1350,24 @@ class CourseMarkSheet(Document):
 			)
 		)
 
+	def main_sheets(self):
+		"""Every live main sheet for this course and term: the original and any
+		addendum to it. An aegrotat completes a main result, and since an
+		addendum a student's main marks -- and their absence -- may be on either.
+		"""
+		return frappe.get_all(
+			"Course Mark Sheet",
+			filters={
+				"course": self.course,
+				"academic_term": self.academic_term,
+				"sitting": MAIN,
+				"docstatus": ["<", 2],
+			},
+			pluck="name",
+			order_by="creation asc",
+			limit_page_length=0,
+		)
+
 	def aegrotat_entries(self):
 		"""Whoever missed a sitting, and only what they missed.
 
@@ -1145,17 +1379,7 @@ class CourseMarkSheet(Document):
 			order_students,
 		)
 
-		main = frappe.get_all(
-			"Course Mark Sheet",
-			filters={
-				"course": self.course,
-				"academic_term": self.academic_term,
-				"sitting": MAIN,
-				"docstatus": ["<", 2],
-			},
-			pluck="name",
-			limit=1,
-		)
+		main = self.main_sheets()
 		if not main:
 			frappe.throw(
 				_(
@@ -1184,7 +1408,7 @@ class CourseMarkSheet(Document):
 			"Course Mark Sheet Entry",
 			fields=["student", "assessment_group"],
 			filters={
-				"parent": main[0],
+				"parent": ["in", main],
 				"parenttype": "Course Mark Sheet",
 				"status": ABSENT,
 				"student": ["in", list(entitled)],
@@ -1208,6 +1432,10 @@ class CourseMarkSheet(Document):
 		]
 
 	def nothing_to_generate_message(self):
+		if self.addendum_to:
+			return _("Every student who belongs on {0} is on it or on an addendum to it already, so there is nobody to add.").format(
+				frappe.bold(self.addendum_to)
+			)
 		if self.sitting == SUPPLEMENTARY:
 			return _("Nobody is marked {0} for {1} in {2}, so there is no supplementary to sit.").format(
 				frappe.bold(SUPPLEMENTARY_COMMENT), frappe.bold(self.course), frappe.bold(self.academic_term)
@@ -1285,6 +1513,11 @@ class CourseMarkSheet(Document):
 			frappe.throw(_("Moderation needs a reason."))
 
 		value = float(value)
+		# Refused here as well as at approval, so the mismatch is caught where
+		# it is made rather than a step later.
+		problem = self.addendum_moderation_problem(moderation_method, value)
+		if problem:
+			frappe.throw(problem)
 		for entry in self.entries:
 			if entry.status != MARKED:
 				continue
@@ -1417,6 +1650,62 @@ def return_for_correction(name, reason):
 	sheet.save()
 	sheet.add_comment("Comment", _("Returned for correction: {0}").format(reason))
 	return sheet.workflow_state
+
+
+@frappe.whitelist()
+def open_addendum(name):
+	"""Open a sheet for the students an approved sheet left out, or return the
+	one already open.
+
+	The way to give marks to a student missed off a sheet that has since been
+	approved -- see the note above `validate_addendum`. Refused where nobody is
+	missing, so it cannot leave an empty sheet behind.
+	"""
+	frappe.only_for(MODERATION_ROLES)
+
+	original = frappe.get_doc("Course Mark Sheet", name)
+	# From an addendum, add to the sheet it adds to, so they do not chain.
+	if original.addendum_to:
+		original = frappe.get_doc("Course Mark Sheet", original.addendum_to)
+	if original.docstatus != 1:
+		frappe.throw(
+			_("Only an approved sheet takes an addendum. Until then, generate its entries again to add anyone missing.")
+		)
+
+	# One at a time, so two people chasing the same missing students do not
+	# open a sheet each.
+	already_open = frappe.get_all(
+		"Course Mark Sheet",
+		filters={"addendum_to": original.name, "docstatus": 0},
+		pluck="name",
+		limit=1,
+	)
+	if already_open:
+		return {"name": already_open[0], "opened": False}
+
+	addendum = frappe.get_doc(
+		dict(
+			{fieldname: original.get(fieldname) for fieldname in ADDENDUM_COPIES},
+			doctype="Course Mark Sheet",
+			addendum_to=original.name,
+			workflow_state=AWAITING_ENTRY,
+		)
+	)
+	# Asked before inserting, so finding nobody missing leaves nothing behind.
+	if not addendum.unclaimed_entries():
+		frappe.throw(addendum.nothing_to_generate_message())
+
+	addendum.insert()
+	addendum.generate_entries()
+
+	students = sorted({entry.student for entry in addendum.entries})
+	original.add_comment(
+		"Info",
+		_("Addendum {0} opened for {1} student(s) missing from this sheet: {2}.").format(
+			addendum.name, len(students), ", ".join(students)
+		),
+	)
+	return {"name": addendum.name, "opened": True, "students": len(students)}
 
 
 @frappe.whitelist()

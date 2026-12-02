@@ -16,6 +16,7 @@
   "student_group",
   "mark_scheme",
   "special_dispensation",
+  "addendum_to",
   "workflow_state",
   "amended_from",
   "section_break_entries",
@@ -121,6 +122,16 @@
    "fieldname": "special_dispensation",
    "fieldtype": "Check",
    "label": "Special Dispensation"
+  },
+  {
+   "depends_on": "eval:doc.addendum_to",
+   "description": "The approved sheet this one adds students to. It carries only the students missing from that sheet, marked against the same scheme.",
+   "fieldname": "addendum_to",
+   "fieldtype": "Link",
+   "label": "Addendum To",
+   "options": "Course Mark Sheet",
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "allow_on_submit": 1,
@@ -300,8 +311,14 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
- "links": [],
- "modified": "2026-12-01 12:00:00.000000",
+ "links": [
+  {
+   "group": "Addenda",
+   "link_doctype": "Course Mark Sheet",
+   "link_fieldname": "addendum_to"
+  }
+ ],
+ "modified": "2026-12-02 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Education Extension",
  "name": "Course Mark Sheet",

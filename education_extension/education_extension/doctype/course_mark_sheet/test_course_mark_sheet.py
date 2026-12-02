@@ -1479,6 +1479,271 @@ class TestSettingSpecialDispensation(FrappeTestCase):
 		self.assertTrue(said("Special dispensation removed"))
 
 
+class TestAddingMissedStudentsToAnApprovedSheet(FrappeTestCase):
+	"""A student left off a sheet that has since been approved.
+
+	Set up the way it happens: the student's rows are taken off a real approved
+	sheet, so they are enrolled for the course and have nothing for it. Their
+	result before that is what they should get back, and nobody else's result
+	may move at any point on the way.
+	"""
+
+	def setUp(self):
+		from education_extension.education_extension.marking import course_marks
+
+		self.sheet = None
+		for name in frappe.get_all(
+			"Course Mark Sheet",
+			filters={"sitting": "Main", "docstatus": 1, "addendum_to": ["is", "not set"]},
+			pluck="name",
+			order_by="creation desc",
+		):
+			doc = frappe.get_doc("Course Mark Sheet", name)
+			students = {entry.student for entry in doc.entries}
+			commented = set(
+				frappe.get_all(
+					"Academic Remark",
+					filters={"course": doc.course, "academic_term": doc.academic_term, "docstatus": 1},
+					pluck="student",
+				)
+			)
+			# Somebody QA has already commented on, so approval is not stopped
+			# for a reason that has nothing to do with these tests.
+			candidates = sorted(students & commented)
+			if len(students) > 1 and candidates:
+				self.sheet, self.student = doc, candidates[0]
+				break
+		if not self.sheet:
+			self.skipTest("no approved main sheet here has a student with a comment")
+
+		frappe.db.savepoint("addendum_test")
+		self.result = self.results()
+		self.marks = [
+			{
+				"student": self.student,
+				"assessment_group": entry.assessment_group,
+				"status": entry.status,
+				"raw_score": entry.raw_score,
+			}
+			for entry in self.sheet.entries
+			if entry.student == self.student
+		]
+		frappe.db.delete(
+			"Course Mark Sheet Entry", {"parent": self.sheet.name, "student": self.student}
+		)
+		self.sheet.reload()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+		frappe.db.rollback(save_point="addendum_test")
+
+	def results(self):
+		from education_extension.education_extension.marking import course_marks
+
+		return {
+			row["student"]: row
+			for row in course_marks(
+				self.sheet.course, self.sheet.academic_year, self.sheet.academic_term
+			)["rows"]
+		}
+
+	def others(self, results):
+		return {student: row for student, row in results.items() if student != self.student}
+
+	def open(self):
+		from education_extension.education_extension.doctype.course_mark_sheet.course_mark_sheet import (
+			open_addendum,
+		)
+
+		return frappe.get_doc("Course Mark Sheet", open_addendum(self.sheet.name)["name"])
+
+	def advance(self, doc, *actions):
+		from frappe.model.workflow import apply_workflow
+
+		for action in actions:
+			doc = apply_workflow(frappe.get_doc("Course Mark Sheet", doc.name), action)
+		return doc
+
+	def entered(self):
+		"""An addendum opened, with the student's marks typed in."""
+		addendum = self.advance(self.open(), "Start Entering")
+		addendum.save_marks(self.marks)
+		return frappe.get_doc("Course Mark Sheet", addendum.name)
+
+	def approved(self):
+		return self.advance(self.entered(), "Submit for Checking", "Mark as Checked", "Approve")
+
+	def test_the_student_gets_their_result_back(self):
+		self.assertNotIn(self.student, self.results(), "the test did not reproduce a missed student")
+
+		self.approved()
+
+		self.assertEqual(self.results().get(self.student), self.result[self.student])
+
+	def test_nothing_reaches_the_student_before_the_addendum_is_approved(self):
+		self.advance(self.entered(), "Submit for Checking", "Mark as Checked")
+		self.assertNotIn(self.student, self.results())
+
+	def test_nobody_elses_result_moves(self):
+		addendum = self.entered()
+		self.assertEqual(self.others(self.results()), self.others(self.result))
+		self.advance(addendum, "Submit for Checking", "Mark as Checked", "Approve")
+		self.assertEqual(self.others(self.results()), self.others(self.result))
+
+	def test_the_addendum_carries_only_the_missed_student(self):
+		addendum = self.open()
+		self.assertEqual(addendum.addendum_to, self.sheet.name)
+		self.assertEqual({entry.student for entry in addendum.entries}, {self.student})
+		self.assertEqual(
+			sorted(entry.assessment_group for entry in addendum.entries),
+			sorted(row["assessment_group"] for row in self.marks),
+		)
+		# Approved as it was, never touched.
+		self.assertEqual(frappe.db.get_value("Course Mark Sheet", self.sheet.name, "docstatus"), 1)
+
+	def test_the_original_says_where_its_missing_students_went(self):
+		"""Read on its own, the original looks like the whole class."""
+		addendum = self.approved()
+		said = frappe.get_all(
+			"Comment",
+			filters={
+				"reference_doctype": "Course Mark Sheet",
+				"reference_name": self.sheet.name,
+				"comment_type": "Info",
+				"content": ["like", f"Addendum {addendum.name}%"],
+			},
+			pluck="content",
+		)
+		self.assertEqual(len(said), 2, "opened and approved")
+		self.assertTrue(all(self.student in text for text in said))
+
+	def test_opening_it_again_returns_the_one_already_open(self):
+		first = self.open()
+		self.assertEqual(self.open().name, first.name)
+		self.assertEqual(frappe.db.count("Course Mark Sheet", {"addendum_to": self.sheet.name}), 1)
+
+	def test_with_nobody_missing_it_is_refused_and_leaves_nothing(self):
+		self.approved()
+		before = frappe.db.count("Course Mark Sheet")
+		with self.assertRaises(frappe.ValidationError):
+			self.open()
+		self.assertEqual(frappe.db.count("Course Mark Sheet"), before)
+
+	def test_a_sheet_still_being_marked_takes_no_addendum(self):
+		from education_extension.education_extension.doctype.course_mark_sheet.course_mark_sheet import (
+			open_addendum,
+		)
+
+		draft = frappe.db.get_value("Course Mark Sheet", {"docstatus": 0}, "name")
+		if not draft:
+			self.skipTest("no draft sheet on this site")
+		with self.assertRaises(frappe.ValidationError):
+			open_addendum(draft)
+
+	def test_it_is_marked_the_way_the_original_was(self):
+		addendum = self.open()
+		for fieldname, value in (("special_dispensation", 1 - (addendum.special_dispensation or 0)), ("academic_year", "1999")):
+			doc = frappe.get_doc("Course Mark Sheet", addendum.name)
+			doc.set(fieldname, value)
+			with self.subTest(field=fieldname), self.assertRaises(frappe.ValidationError):
+				doc.save()
+
+	def test_a_student_cannot_have_marks_on_two_sheets(self):
+		addendum = self.entered()
+		classmate = next(entry for entry in self.sheet.entries)
+		addendum.append(
+			"entries",
+			{
+				"student": classmate.student,
+				"assessment_group": classmate.assessment_group,
+				"status": NOT_MARKED,
+				"maximum_score": 100,
+			},
+		)
+		with self.assertRaises(frappe.ValidationError):
+			addendum.save()
+
+	def test_an_unmoderated_class_leaves_the_addendum_unmoderated(self):
+		addendum = self.advance(self.entered(), "Submit for Checking", "Mark as Checked")
+		with self.assertRaises(frappe.ValidationError):
+			addendum.apply_moderation(MODERATION_FLAT, 5, "trying")
+
+	def test_a_moderated_class_moderates_the_addendum_the_same_way(self):
+		frappe.db.set_value(
+			"Course Mark Sheet",
+			self.sheet.name,
+			{"moderation_method": MODERATION_FLAT, "moderation_value": 5},
+		)
+		addendum = self.advance(self.entered(), "Submit for Checking", "Mark as Checked")
+
+		with self.assertRaises(frappe.ValidationError, msg="approved without the class's moderation"):
+			self.advance(addendum, "Approve")
+		with self.assertRaises(frappe.ValidationError, msg="moderated differently from the class"):
+			frappe.get_doc("Course Mark Sheet", addendum.name).apply_moderation(MODERATION_FLAT, 3, "trying")
+
+		frappe.get_doc("Course Mark Sheet", addendum.name).apply_moderation(MODERATION_FLAT, 5, "as the class")
+		self.advance(addendum, "Record Moderation", "Approve")
+		self.assertEqual(frappe.db.get_value("Course Mark Sheet", addendum.name, "docstatus"), 1)
+
+	def test_amending_the_original_leaves_the_addendum_students_off(self):
+		addendum = self.approved()
+		self.sheet.reload()
+		self.sheet.cancel()
+
+		amended = frappe.copy_doc(self.sheet)
+		amended.amended_from = self.sheet.name
+		amended.workflow_state = AWAITING_ENTRY
+		amended.insert()
+		amended.generate_entries()
+
+		self.assertNotIn(self.student, {entry.student for entry in amended.entries})
+		self.assertEqual(frappe.db.get_value("Course Mark Sheet", addendum.name, "docstatus"), 1)
+
+	def test_an_aegrotat_finds_an_absence_recorded_on_the_addendum(self):
+		components = self.sheet.assessment_components()
+		exam = next(
+			(row for row in self.marks if components.get(row["assessment_group"]) != COURSEWORK), None
+		)
+		if not exam:
+			self.skipTest("the scheme has no exam")
+		exam["status"], exam["raw_score"] = ABSENT, 0
+		self.approved()
+		frappe.db.set_value(
+			"Academic Remark",
+			{"student": self.student, "course": self.sheet.course, "academic_term": self.sheet.academic_term, "docstatus": 1},
+			"remark",
+			AEGROTAT_COMMENT,
+		)
+
+		aegrotat = frappe.get_doc(
+			{
+				"doctype": "Course Mark Sheet",
+				"course": self.sheet.course,
+				"academic_year": self.sheet.academic_year,
+				"academic_term": self.sheet.academic_term,
+				"sitting": AEGROTAT,
+				"mark_scheme": self.sheet.mark_scheme,
+			}
+		)
+		self.assertIn((self.student, exam["assessment_group"]), aegrotat.aegrotat_entries())
+
+	def test_a_mark_change_finds_the_mark_on_the_addendum(self):
+		addendum = self.approved()
+		change = frappe.get_doc(
+			{
+				"doctype": "Mark Change",
+				"student": self.student,
+				"course": self.sheet.course,
+				"academic_year": self.sheet.academic_year,
+				"academic_term": self.sheet.academic_term,
+				"sitting": "Main",
+				"assessment_group": self.marks[0]["assessment_group"],
+			}
+		)
+		found = change.find_mark()
+		self.assertEqual(found.sheet, addendum.name)
+
+
 def run_tests(verbosity=2):
 	"""Run these from a console, since bench run-tests cannot bootstrap this site.
 
@@ -1500,6 +1765,7 @@ def run_tests(verbosity=2):
 		TestTheGridAsksForTheSheetByName,
 		TestASpecialDispensationSheet,
 		TestSettingSpecialDispensation,
+		TestAddingMissedStudentsToAnApprovedSheet,
 	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)

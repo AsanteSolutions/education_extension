@@ -48,7 +48,30 @@ frappe.ui.form.on('Course Mark Sheet', {
 				: '',
 			'orange',
 		)
+		// The cap is the original's, like the scheme; the server refuses a
+		// different one, so the box is not offered.
+		frm.set_df_property('special_dispensation', 'read_only', frm.doc.addendum_to ? 1 : 0)
+		if (frm.doc.addendum_to) {
+			frm.dashboard.set_headline_alert(
+				__(
+					'Addendum to {0}: only the students missing from it, marked against its scheme.',
+					[frappe.utils.get_form_link('Course Mark Sheet', frm.doc.addendum_to, true)],
+				),
+				'blue',
+			)
+		}
 		if (frm.is_new()) return
+
+		// A student left off a sheet that has since been approved. The approved
+		// sheet cannot take them without being cancelled, which would take
+		// everyone else's result down with it.
+		if (
+			frm.doc.docstatus === 1 &&
+			!frm.doc.addendum_to &&
+			frappe.user.has_role(['Academics User', 'Education Manager', 'System Manager'])
+		) {
+			frm.add_custom_button(__('Add Missed Students'), () => open_addendum(frm))
+		}
 
 		if (ENTRY_STATES.includes(frm.doc.workflow_state)) {
 			frm.add_custom_button(__('Generate Entries'), () => generate_entries(frm))
@@ -106,6 +129,31 @@ function show_progress(frm) {
 	frm.dashboard.add_indicator(
 		__('{0} of {1} marks entered', [done, entries.length]),
 		done === entries.length ? 'green' : 'orange',
+	)
+}
+
+function open_addendum(frm) {
+	frappe.confirm(
+		__(
+			'Open an addendum for the students missing from this sheet? It goes through entry, checking and approval like this one did, and this sheet stays as it is.',
+		),
+		() => {
+			frappe
+				.xcall(
+					'education_extension.education_extension.doctype.course_mark_sheet.course_mark_sheet.open_addendum',
+					{ name: frm.doc.name },
+				)
+				.then((done) => {
+					if (!done) return
+					frappe.show_alert({
+						message: done.opened
+							? __('{0} opened for {1} students', [done.name, done.students])
+							: __('{0} is already open for them', [done.name]),
+						indicator: 'green',
+					})
+					frappe.set_route('Form', 'Course Mark Sheet', done.name)
+				})
+		},
 	)
 }
 
@@ -199,7 +247,33 @@ function withdraw_semester_mark(frm) {
 	})
 }
 
+// An addendum is moderated exactly as its original was, so the dialog opens on
+// those figures, fixed. The server refuses anything else either way.
 function moderate(frm) {
+	if (!frm.doc.addendum_to) return moderation_dialog(frm)
+	frappe.db
+		.get_value('Course Mark Sheet', frm.doc.addendum_to, [
+			'moderation_method',
+			'moderation_value',
+		])
+		.then(({ message }) => {
+			if (!message || !['Linear Scale', 'Flat Adjustment'].includes(message.moderation_method)) {
+				frappe.msgprint(
+					__('{0} was approved without moderation, so this addendum is not moderated either.', [
+						frm.doc.addendum_to,
+					]),
+				)
+				return
+			}
+			moderation_dialog(frm, {
+				moderation_method: message.moderation_method,
+				value: message.moderation_value,
+				reason: __('As moderated on {0}.', [frm.doc.addendum_to]),
+			})
+		})
+}
+
+function moderation_dialog(frm, fixed) {
 	const dialog = new frappe.ui.Dialog({
 		title: __('Moderate Marks'),
 		fields: [
@@ -247,6 +321,11 @@ function moderate(frm) {
 			})
 		},
 	})
+	if (fixed) {
+		dialog.set_values(fixed)
+		dialog.set_df_property('moderation_method', 'read_only', 1)
+		dialog.set_df_property('value', 'read_only', 1)
+	}
 	dialog.show()
 }
 

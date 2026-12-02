@@ -409,7 +409,13 @@ def _sheet_mark_rows(condition, params):
 		    -- coursework half travels on that signature: the exam marks are not
 		    -- checked yet, and an unrecognised assessment is not coursework by
 		    -- default -- it waits for the sheet to be approved like anything else.
-		    or (sheet.semester_mark_approved = 1 and criterion.component = 'Coursework')
+		    --
+		    -- Only on a sheet still in progress. A cancelled sheet keeps its
+		    -- sign-off flag, and its amendment is given a copy of it, so without
+		    -- this the coursework reached students from both and every mark was
+		    -- counted twice.
+		    or (sheet.docstatus = 0 and sheet.semester_mark_approved = 1
+		        and criterion.component = 'Coursework')
 		  )
 		  and {condition}
 		""".format(condition=condition),

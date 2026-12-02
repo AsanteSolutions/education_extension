@@ -1390,6 +1390,71 @@ def keys_with_no_comment_yet():
 	return None
 
 
+class TestACancelledSheetPublishesNothing(FrappeTestCase):
+	"""Cancelling a sheet takes back everything it published, the signed-off
+	coursework included.
+
+	The sign-off flag stays on a cancelled sheet and is copied onto its
+	amendment, so the coursework used to reach students from both: every mark
+	counted twice, and a mark corrected on the amendment averaged with the one
+	it corrected.
+	"""
+
+	def setUp(self):
+		row = frappe.db.sql(
+			"""
+			select sheet.name, sheet.course, sheet.academic_term, entry.student
+			from `tabCourse Mark Sheet` sheet
+			join `tabCourse Mark Sheet Entry` entry on entry.parent = sheet.name
+			join `tabCourse Mark Scheme Criterion` criterion
+			  on criterion.parent = sheet.mark_scheme
+			 and criterion.assessment_group = entry.assessment_group
+			where sheet.docstatus = 1 and sheet.sitting = 'Main'
+			  and criterion.component = 'Coursework' and entry.status = 'Marked'
+			order by sheet.creation desc
+			limit 1
+			""",
+			as_dict=True,
+		)
+		if not row:
+			self.skipTest("no approved main sheet with a coursework mark")
+		self.row = row[0]
+		frappe.db.savepoint("cancelled_sheet_test")
+
+	def tearDown(self):
+		frappe.db.rollback(save_point="cancelled_sheet_test")
+
+	def seen(self):
+		from education_extension.education_extension.marking import get_assessment_results
+
+		return get_assessment_results(self.row.student, self.row.academic_term).get(self.row.course, [])
+
+	def test_its_signed_off_coursework_no_longer_reaches_students(self):
+		self.assertTrue(self.seen(), "the test did not start from a mark the student can see")
+
+		frappe.db.set_value(
+			"Course Mark Sheet",
+			self.row.name,
+			{"docstatus": 2, "semester_mark_approved": 1},
+			update_modified=False,
+		)
+
+		self.assertEqual(self.seen(), [])
+
+	def test_a_draft_signed_off_sheet_still_publishes_its_coursework(self):
+		"""The rule the fix narrows, kept: sign-off before approval is how the
+		DP reaches students ahead of the exams."""
+		frappe.db.set_value(
+			"Course Mark Sheet",
+			self.row.name,
+			{"docstatus": 0, "semester_mark_approved": 1},
+			update_modified=False,
+		)
+		seen = self.seen()
+		self.assertTrue(seen)
+		self.assertEqual(len(seen), len({row["assessment_group"] for row in seen}))
+
+
 def run_tests(verbosity=2):
 	"""Run these from a console, since bench run-tests cannot bootstrap this site."""
 	suite = unittest.TestSuite()
@@ -1407,6 +1472,7 @@ def run_tests(verbosity=2):
 		TestAnOptionalAssessmentNobodySat,
 		TestTheLegacyPathReadsTheSittingToo,
 		TestFilingAndWithdrawingAComment,
+		TestACancelledSheetPublishesNothing,
 	):
 		suite.addTests(loader.loadTestsFromTestCase(case))
 	return unittest.TextTestRunner(verbosity=verbosity).run(suite)
